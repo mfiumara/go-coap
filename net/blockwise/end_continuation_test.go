@@ -1,0 +1,226 @@
+package blockwise
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/stretchr/testify/require"
+)
+
+// A request for the next block that fails ends its transfer. The
+// registration of an observation that waits for the response fails, unless the
+// response may not be authentic: the next one may complete the registration.
+func TestEndContinuationEndsTransfer(t *testing.T) {
+	errFailed := errors.New("failed")
+	for _, tc := range []struct {
+		name         string
+		notification bool
+		unverified   bool
+		fails        bool
+	}{
+		{name: "response without Observe", fails: true},
+		{name: "unverified response without Observe", unverified: true},
+		{name: "notification", notification: true, fails: true},
+		{name: "unverified notification", notification: true, unverified: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObservationInstanceClient(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := inBackground(c.startObservation(ctx))
+			sending := c.bw.sendingMessagesCache.Length()
+			block := blockOf(t, c.body, c.token, 0)
+			if tc.notification {
+				block = c.notification()
+			}
+			if tc.unverified {
+				block.SetContext(unverifiedresponse.With(block.Context()))
+			}
+			next := c.receive(block)
+			require.NotNil(t, next)
+			require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+
+			EndContinuation(next.Context(), nil)
+			require.Equal(t, 1, c.bw.receivingMessagesCache.Length(), "nothing failed")
+			EndContinuation(next.Context(), errFailed)
+			require.Zero(t, c.bw.receivingMessagesCache.Length())
+			require.Equal(t, sending, c.bw.sendingMessagesCache.Length())
+			if tc.fails {
+				require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
+				return
+			}
+			req, ok := c.handler.GetObservationRequest(c.token)
+			require.True(t, ok)
+			defer c.bw.cc.ReleaseMessage(req)
+			require.NotNil(t, observationinstance.RegistrationOf(req.Context()))
+			select {
+			case r := <-done:
+				require.FailNow(t, "the registration ended", "%v", r.err)
+			default:
+			}
+			cancel()
+			require.ErrorIs(t, requireRegistrationResult(t, done).err, context.Canceled)
+		})
+	}
+	// Any other request continues nothing.
+	EndContinuation(context.Background(), errFailed)
+}
+
+// A request for the next block that fails after its transfer went on, as the
+// block came in reply to another one, does not end the transfer.
+func TestEndContinuationKeepsTransferThatWentOn(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	c.body = bytes.Repeat([]byte("0123456789abcdef"), 3)
+	done := inBackground(c.startObservation(t.Context()))
+	first := c.receive(blockOf(t, c.body, c.token, 0))
+	second := c.receive(blockOf(t, c.body, c.token, 1))
+	EndContinuation(first.Context(), errFailed)
+	require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+	EndContinuation(second.Context(), errFailed)
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+	require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
+}
+
+// The response to a deregistration takes the place of the final response to
+// the registration, with the same token: a failed request for the next block of
+// the latter does not end the wait for the former.
+func TestEndContinuationOfReplacedTransfer(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	req := pool.NewMessage(t.Context())
+	req.SetCode(codes.GET)
+	req.SetToken(c.token)
+	_, err := c.bw.Do(req, SZX16, 1024, c.remote, func(sent *pool.Message) (*pool.Message, error) {
+		ofRegistration := blockOf(t, c.body, c.token, 0)
+		ofRegistration.SetContext(observationinstance.WithRegistrationAnswer(ofRegistration.Context()))
+		replaced := c.receive(ofRegistration)
+		require.NotNil(t, replaced)
+		next := c.receive(blockOf(t, c.body, c.token, 0))
+		require.NotNil(t, next)
+		require.True(t, ContinuationReplaced(replaced.Context()))
+
+		EndContinuation(replaced.Context(), errFailed)
+		require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+		require.NoError(t, ResponseError(sent.Context()))
+		EndContinuation(next.Context(), errFailed)
+		require.Zero(t, c.bw.receivingMessagesCache.Length())
+		return nil, ResponseError(sent.Context())
+	})
+	require.ErrorIs(t, err, errFailed)
+}
+
+// Once the response is complete, no failed request for one of its blocks ends
+// the wait for it, nor does one for a block of the response it replaced.
+func TestEndContinuationOfCompleteTransfer(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	req := pool.NewMessage(t.Context())
+	req.SetCode(codes.GET)
+	req.SetToken(c.token)
+	_, err := c.bw.Do(req, SZX16, 1024, c.remote, func(sent *pool.Message) (*pool.Message, error) {
+		ofRegistration := blockOf(t, c.body, c.token, 0)
+		ofRegistration.SetContext(observationinstance.WithRegistrationAnswer(ofRegistration.Context()))
+		replaced := c.receive(ofRegistration)
+		next := c.receive(blockOf(t, c.body, c.token, 0))
+		require.Nil(t, c.receive(blockOf(t, c.body, c.token, 1)))
+		require.Zero(t, c.bw.receivingMessagesCache.Length())
+		EndContinuation(replaced.Context(), errFailed)
+		require.NoError(t, ResponseError(sent.Context()))
+		EndContinuation(next.Context(), errFailed)
+		return nil, ResponseError(sent.Context())
+	})
+	require.NoError(t, err)
+}
+
+// A failure told twice counts once: the other request for the block may still
+// be answered.
+func TestEndContinuationTwice(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	done := inBackground(c.startObservation(t.Context()))
+	first := c.receive(blockOf(t, c.body, c.token, 0))
+	second := c.receive(blockOf(t, c.body, c.token, 0))
+	EndContinuation(first.Context(), errFailed)
+	EndContinuation(first.Context(), errFailed)
+	require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+	EndContinuation(second.Context(), errFailed)
+	require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
+}
+
+// A request for the next block that was not sent ends the transfer although
+// another one for the block has not failed, but one for a block before does not.
+func TestEndContinuationNotSent(t *testing.T) {
+	errNotSent := &requestnotsent.Error{Err: errors.New("not sent")}
+	c := newObservationInstanceClient(t)
+	c.body = bytes.Repeat([]byte("0123456789abcdef"), 3)
+	done := inBackground(c.startObservation(t.Context()))
+	earlier := c.receive(blockOf(t, c.body, c.token, 0))
+	require.NotNil(t, c.receive(blockOf(t, c.body, c.token, 1)))
+	second := c.receive(blockOf(t, c.body, c.token, 1))
+	EndContinuation(earlier.Context(), errNotSent)
+	require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+	EndContinuation(second.Context(), errNotSent)
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+	require.ErrorIs(t, requireRegistrationResult(t, done).err, errNotSent)
+}
+
+// The registration goes on while the rest of another notification is fetched:
+// it fails once that ends too.
+func TestEndContinuationWhileAnotherNotificationIsFetched(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	done := inBackground(c.startObservation(t.Context()))
+	first := c.receive(c.notification())
+	newer := c.notification()
+	newer.SetObserve(8)
+	second := c.receive(newer)
+	require.NotNil(t, second)
+	EndContinuation(first.Context(), errFailed)
+	select {
+	case r := <-done:
+		require.FailNow(t, "the registration ended", "%v", r.err)
+	default:
+	}
+	EndContinuation(second.Context(), errFailed)
+	require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
+}
+
+// Without a transfer, each last block of a notification makes the client ask
+// for its first block again. The continuation ends once these requests all
+// failed, or were answered so that another one was sent.
+func TestEndContinuationWithoutTransfer(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	c.observe(1)
+	stored := c.bw.sendingMessagesCache.Length()
+	continuation := c.receive(c.notification()).Token()
+	require.Equal(t, stored+1, c.bw.sendingMessagesCache.Length())
+	c.bw.deleteReceivedMessage(tokenExchangeKey(continuation))
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+	last := func() *pool.Message { return blockOf(t, c.body, continuation, 1) }
+
+	first := c.receive(last())
+	second := c.receive(last())
+	answer := last()
+	answer.SetContext(WithAnsweredRequest(answer.Context(), second.Context()))
+	third := c.receive(answer)
+	EndContinuation(first.Context(), errFailed)
+	require.Equal(t, stored+1, c.bw.sendingMessagesCache.Length())
+	EndContinuation(third.Context(), errFailed)
+	require.Equal(t, stored, c.bw.sendingMessagesCache.Length())
+}
+
+// A context is marked only for the answer to a request that continues a
+// transfer.
+func TestWithAnsweredRequestOfOtherRequest(t *testing.T) {
+	ctx := t.Context()
+	require.Equal(t, ctx, WithAnsweredRequest(ctx, context.Background()))
+}

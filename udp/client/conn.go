@@ -392,6 +392,32 @@ func (m *midElement) sentBlock2WithMore() bool {
 	return err == nil && more
 }
 
+// endContinuation ends the block-wise transfer that the message continues, if
+// it is a request for the next block, with err, the reason why the message
+// failed. The caller that waits for the response of the transfer returns err.
+func (m *midElement) endContinuation(err error) {
+	var ctx context.Context
+	m.private.Lock()
+	if m.private.msg != nil {
+		ctx = m.private.msg.Context()
+	}
+	m.private.Unlock()
+	blockwise.EndContinuation(ctx, err)
+}
+
+// markAnswered marks r, an ACK matched to m by message ID, as the answer to the
+// message of m when it is a piggybacked response to it.
+func (m *midElement) markAnswered(r *pool.Message) {
+	if r.Code() == codes.Empty || !m.answeredByPiggybackedResponse(r) {
+		return
+	}
+	m.private.Lock()
+	defer m.private.Unlock()
+	if m.private.msg != nil {
+		r.SetContext(blockwise.WithAnsweredRequest(r.Context(), m.private.msg.Context()))
+	}
+}
+
 func (m *midElement) ReleaseMessage(cc *Conn) {
 	m.private.Lock()
 	defer m.private.Unlock()
@@ -1161,12 +1187,22 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	case <-req.Context().Done():
 		return nil, req.Context().Err()
 	case <-cc.Context().Done():
-		return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
+		return nil, closedError(req, cc.session.Context().Err())
 	case resp := <-respChan:
 		return resp, nil
 	case <-blockwise.ResponseFailed(req.Context()):
 		return nil, blockwise.ResponseError(req.Context())
 	}
+}
+
+// closedError returns the error of req, a request sent with Do that waits as
+// the connection is closed with the reason err. The error that ended its
+// transfer before, which may also have closed the connection, takes precedence.
+func closedError(req *pool.Message, err error) error {
+	if failed := blockwise.ResponseError(req.Context()); failed != nil {
+		return failed
+	}
+	return fmt.Errorf("connection was closed: %w", err)
 }
 
 func requestMayHaveBeenSent(err error) bool {
@@ -1515,11 +1551,41 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 		}
 		return req.Context().Err()
 	case <-cc.Context().Done():
-		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
+		return closedError(req, cc.Context().Err())
 	case <-blockwise.ResponseFailed(req.Context()):
-		// A rejected separate response ends the request even when its ACK
-		// was lost (RFC 7252 section 5.2.2).
-		return blockwise.ResponseError(req.Context())
+		return cc.endedWaitForAcknowledge(req, waitForResponseChan)
+	}
+}
+
+// transferEndedError is the error of a message that the peer has not
+// acknowledged as err ended the transfer it belongs to: the message itself did
+// not fail.
+type transferEndedError struct {
+	err error
+}
+
+func (e *transferEndedError) Error() string {
+	return e.err.Error()
+}
+
+func (e *transferEndedError) Unwrap() error {
+	return e.err
+}
+
+// endedWaitForAcknowledge returns the result of waitForAcknowledge once the
+// transfer of req ended. While the exchange of req is registered, only the
+// transfer ended: a rejected separate response ends the request even when its
+// ACK was lost (RFC 7252 section 5.2.2). Otherwise its ACK or its failure,
+// which may have ended the transfer, is about to be told.
+func (cc *Conn) endedWaitForAcknowledge(req *pool.Message, waitForResponseChan chan error) error {
+	if element, ok := cc.midHandlerContainer.Load(req.MessageID()); ok && element.waitForAcknowledge == waitForResponseChan {
+		return &transferEndedError{err: blockwise.ResponseError(req.Context())}
+	}
+	select {
+	case err := <-waitForResponseChan:
+		return err
+	case <-cc.Context().Done():
+		return closedError(req, cc.Context().Err())
 	}
 }
 
@@ -1690,8 +1756,18 @@ func restoreIfNotSent(notSent func() bool, err error) error {
 // has none (RFC 7252 section 4.3), so the caller runs its cleanup once the
 // write has ended.
 func (cc *Conn) writeProtectedMessageAsync(wireReq *pool.Message, midCleanup func(), cleanupTransferred *bool) (bool, error) {
-	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
-		// do nothing
+	ctx := wireReq.Context()
+	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+		if response.Type() == message.Reset {
+			// As for a request that waits for its acknowledgement: the peer
+			// does not answer the request for the next block of a transfer.
+			errReset := fmt.Errorf(errFmtWriteRequest, ErrMessageReset)
+			blockwise.EndContinuation(ctx, errReset)
+			if _, continues := blockwise.ContinuationOf(ctx); continues {
+				// As in writeHandlerResponseForCode.
+				cc.errors(errReset)
+			}
+		}
 	}, nil, midCleanup)
 	if err != nil {
 		return false, &client.RequestNotSentError{Err: err}
@@ -3478,6 +3554,17 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		cc.debugf("udp: request continuation abandoned, its exchange ended: token=%v err=%v", response.Token(), err)
 		return nil
 	}
+	if continuationUnanswered(err) {
+		// Only the transfer ends, as a request without blocks does.
+		blockwise.EndContinuation(response.Context(), err)
+		if errors.Is(err, ErrMessageReset) {
+			// The upload may be that of a request written with WriteMessage,
+			// which has returned. The end of the retransmissions was reported
+			// already (see expireMidHandler).
+			cc.errors(err)
+		}
+		return nil
+	}
 	return err
 }
 
@@ -3556,13 +3643,23 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 
 // continuationAbandoned reports whether the synchronous request-class write at
 // the end of writeHandlerResponseForCode (the next Block1 block) failed only
-// because the context of the exchange it continues has ended, see
-// writecontext.ExchangeEnded. A server write timeout never counts. The Block2
+// because the exchange it continues has ended: its context, see
+// writecontext.ExchangeEnded, or its transfer, before the peer acknowledged the
+// request, see transferEndedError. A server write timeout never counts. The Block2
 // continuation request is written by writeBlock2Continuation, which checks its
 // transfer context the same way. A continuation that was not sent, as a later
 // request superseded it (see errOSCOREContinuationSuperseded), is abandoned too.
 func continuationAbandoned(continuation *pool.Message, err error) bool {
-	return errors.Is(err, errOSCOREContinuationSuperseded) || writecontext.ExchangeEnded(continuation.Context(), err)
+	var ended *transferEndedError
+	return errors.As(err, &ended) || errors.Is(err, errOSCOREContinuationSuperseded) || writecontext.ExchangeEnded(continuation.Context(), err)
+}
+
+// continuationUnanswered reports whether err, with which the synchronous
+// request-class write at the end of writeHandlerResponseForCode failed, tells
+// that the peer did not acknowledge the request, or rejected it with a Reset.
+// This says nothing about the connection, unlike a failed write.
+func continuationUnanswered(err error) bool {
+	return errors.Is(err, ErrMessageNotAcknowledged) || errors.Is(err, ErrMessageReset)
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
@@ -3684,6 +3781,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 // midHandlerContainer, with r, which acknowledges or resets it.
 func (cc *Conn) acknowledgeMidElement(elem *midElement, r *pool.Message, matched bool) {
 	r.SetMatchedByMessageID(matched)
+	elem.markAnswered(r)
 	elem.runCleanup()
 	elem.ReleaseMessage(cc)
 	resp := cc.AcquireMessage(cc.Context())
@@ -4640,27 +4738,29 @@ func (cc *Conn) expireMidHandler(key int32, value *midElement, exhausted bool) {
 		return
 	}
 	value.runCleanup()
-	value.ReleaseMessage(cc)
 	reason := context.DeadlineExceeded
 	if exhausted {
 		reason = ErrMessageNotAcknowledged
 	}
 	expired := fmt.Errorf(errFmtWriteRequest, reason)
+	value.endContinuation(expired)
+	value.ReleaseMessage(cc)
 	notifyWaitForAcknowledge(value.waitForAcknowledge, expired)
 	cc.errors(expired)
 }
 
 func (cc *Conn) reportMidHandlerMessageError(key int32, value *midElement, err error) {
-	if cc.removeMidHandlerIfCurrent(key, value) {
-		value.runCleanup()
-		value.ReleaseMessage(cc)
-	}
-	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+	err = fmt.Errorf(errFmtWriteRequest, err)
+	cc.removeFailedMidHandler(key, value, err)
+	cc.errors(err)
 }
 
 func (cc *Conn) removeFailedMidHandler(key int32, value *midElement, err error) {
 	if cc.removeMidHandlerIfCurrent(key, value) {
 		value.runCleanup()
+		// Before the writer learns of it: it may close the connection, and the
+		// request that waits for the response must return err.
+		value.endContinuation(err)
 		notifyWaitForAcknowledge(value.waitForAcknowledge, err)
 		value.ReleaseMessage(cc)
 	}
