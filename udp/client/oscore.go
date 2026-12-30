@@ -157,6 +157,11 @@ type udpOSCORERequest struct {
 	digest   [sha256.Size]byte
 	expires  time.Time
 	inFlight bool
+	// arrival is that of the request (see udpOSCORERequestContext).
+	arrival uint64
+	// replied is set once the reply to this request was cached. Until then the
+	// cache may hold the reply to an earlier request with its message ID.
+	replied bool
 	// acknowledged is set once an Empty ACK to the request was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
@@ -817,10 +822,11 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
+	arrival := cc.oscoreRequestArrivals.Add(1)
 	protected := req.HasOption(message.OSCORE)
 	processed := false
 	if protected {
-		handled, err := cc.beginOSCORERequest(req, digest)
+		handled, err := cc.beginOSCORERequest(req, digest, arrival)
 		if handled || err != nil {
 			return handled, err
 		}
@@ -849,7 +855,6 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	if securityContext != nil {
 		processed = protected
 		requestInfo = securityContext.RequestInfo()
-		arrival := cc.oscoreRequestArrivals.Add(1)
 		ctx := observationidentity.WithRequestArrival(req.Context(), arrival)
 		req.SetContext(context.WithValue(ctx, udpOSCORERequestContextKey{}, udpOSCORERequestContext{
 			context:  securityContext,
@@ -863,7 +868,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	if securityContext == nil {
 		req.SetContext(context.WithValue(req.Context(), udpPlaintextRequestContextKey{}, udpOSCORERequestContext{
 			options: oscore.CloneOptions(plaintext.Options),
-			arrival: cc.oscoreRequestArrivals.Add(1),
+			arrival: arrival,
 			conn:    cc,
 			token:   oscore.ExchangeTrackerKey(req.Token()),
 		}))
@@ -873,7 +878,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	return false, nil
 }
 
-func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) (bool, error) {
+func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte, arrival uint64) (bool, error) {
 	cc.oscoreMu.Lock()
 	cached, exists := cc.oscoreRequests[req.MessageID()]
 	if exists && !cached.inFlight && !time.Now().Before(cached.expires) {
@@ -885,6 +890,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 			digest:   digest,
 			expires:  time.Now().Add(ExchangeLifetime),
 			inFlight: true,
+			arrival:  arrival,
 		}
 		cc.oscoreMu.Unlock()
 		return false, nil
@@ -894,7 +900,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 		return false, fmt.Errorf("%w: Message ID reused for different protected request",
 			oscore.ErrInvalidOSCOREMessage)
 	}
-	if cached.inFlight {
+	if cached.inFlight || !cached.replied {
 		return true, nil
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
@@ -1001,7 +1007,7 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	if protected && req.Type() == message.Confirmable {
-		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
+		if err := cc.addVerifiedResponseToCache(req.Context(), req.MessageID(), resp); err != nil {
 			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
 		}
 	}
@@ -1017,11 +1023,13 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 // retransmitOSCOREResponse answers a retransmitted protected request with its
 // cached response. If the bounded cache has evicted it, a confirmable request
 // whose Empty ACK was cached (acknowledged) is acknowledged again with an Empty
-// ACK built anew (RFC 7252 §4.5); the handler is not invoked again.
+// ACK built anew (RFC 7252 §4.5); the handler is not invoked again. The
+// response to another request with its message ID, which OSCORE does not
+// protect, is never sent for it (see verifiedMessageID).
 func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
-	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
+	ok, err := cc.getResponseFromCache(verifiedMessageID(req.MessageID()), resp)
 	if err != nil {
 		return fmt.Errorf("load cached OSCORE response: %w", err)
 	}
@@ -1031,10 +1039,11 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) e
 		}
 		resp.SetCode(codes.Empty)
 	}
-	resp.SetMessageID(req.MessageID())
 	if req.Type() == message.Confirmable {
 		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(req.MessageID())
 	} else {
+		// It keeps its own message ID, as in repeatCachedResponse.
 		resp.SetType(message.NonConfirmable)
 	}
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
