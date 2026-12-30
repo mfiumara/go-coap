@@ -191,10 +191,11 @@ func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 // message was matched to a request by message ID.
 func setMessagePreservingControlMessage(msg *pool.Message, replacement message.Message) {
 	controlMessage := msg.ControlMessage()
-	matched := msg.MatchedByMessageID()
+	matched, answersRegistration := msg.MatchedByMessageID(), msg.AnswersRegistration()
 	msg.SetMessage(replacement)
 	msg.SetControlMessage(controlMessage)
 	msg.SetMatchedByMessageID(matched)
+	msg.SetAnswersRegistration(answersRegistration)
 }
 
 type oscoreOuterBlockwiseContextKey struct{}

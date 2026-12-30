@@ -52,6 +52,8 @@ type Message struct {
 	body               io.ReadSeeker
 	sequence           uint64
 	matchedByMessageID bool
+	// answersRegistration is set and cleared as matchedByMessageID is.
+	answersRegistration bool
 
 	// local vars
 	bufferUnmarshal []byte
@@ -250,6 +252,7 @@ func (r *Message) Reset() {
 	r.isModified = false
 	r.controlMessage = nil
 	r.matchedByMessageID = false
+	r.answersRegistration = false
 	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = nil
@@ -666,6 +669,21 @@ func (r *Message) SetMatchedByMessageID(matched bool) {
 // handlers run, and Reset clears it.
 func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
+}
+
+// SetAnswersRegistration stores transient transport state for a message with
+// the message ID of an Observe registration.
+func (r *Message) SetAnswersRegistration(answers bool) {
+	r.answersRegistration = answers
+}
+
+// AnswersRegistration reports whether the request that the transport matched
+// this message to by message ID registers an observation or refreshes its
+// registration (RFC 7641 section 3.3.1): the message then does not answer a
+// later deregistration with the same token. Like MatchedByMessageID, it is set
+// on receipt, and Reset clears it.
+func (r *Message) AnswersRegistration() bool {
+	return r.answersRegistration
 }
 
 // Hijack takes ownership of a received message from the transport, which then

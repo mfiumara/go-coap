@@ -5359,8 +5359,10 @@ type observeContinuation struct {
 	observation        any
 	observe            uint32
 	matchedByMessageID bool
-	authenticated      bool
-	sequence           uint64
+	// answersRegistration is that of the first block.
+	answersRegistration bool
+	authenticated       bool
+	sequence            uint64
 	// ofRequest is set when the continuation fetches the rest of the
 	// response to a request of a Do, such as a deregistration, rather than
 	// of a notification of an observation: it is the wait of that Do, done
@@ -5440,6 +5442,7 @@ func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)
 	msg.SetMatchedByMessageID(c.matchedByMessageID)
+	msg.SetAnswersRegistration(c.answersRegistration)
 	if c.authenticated {
 		observation.SetAuthenticatedSequenceNumber(msg, c.sequence)
 	}
@@ -5872,6 +5875,9 @@ type sentRequestLookup struct {
 	entry *sendingMessage
 	// released is set when the response answers no request in flight.
 	released bool
+	// partial is set when the response is a block of a late notification that
+	// cannot be completed (see requestOfLateBlock).
+	partial bool
 }
 
 // getSentRequestOfResponse is getSentRequestWithEndpointStatus for r, a
@@ -5998,12 +6004,13 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, r
 	observe, _ := first.Observe()
 	sequence, authenticated := observation.AuthenticatedSequenceNumber(first.Context())
 	sending.continuationOf = &observeContinuation{
-		token:              append(message.Token{}, sentRequest.Token()...),
-		observation:        instance,
-		observe:            observe,
-		matchedByMessageID: first.MatchedByMessageID(),
-		authenticated:      authenticated,
-		sequence:           sequence,
+		token:               append(message.Token{}, sentRequest.Token()...),
+		observation:         instance,
+		observe:             observe,
+		matchedByMessageID:  first.MatchedByMessageID(),
+		answersRegistration: first.AnswersRegistration(),
+		authenticated:       authenticated,
+		sequence:            sequence,
 	}
 	if instance == nil {
 		sending.continuationOf.ofRequest = responseFailureOf(bwSentRequest.Context())
@@ -6309,6 +6316,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	// options, token, type, message ID, sequence, context and control message
 	// of the block that completes it (see appendReceivedBlock).
 	msg.SetMatchedByMessageID(r.MatchedByMessageID())
+	msg.SetAnswersRegistration(r.AnswersRegistration())
 	identity := blockProtectionIdentityFor(r)
 	mg = newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
 	firstBlock := r.Context()
@@ -6845,9 +6853,35 @@ func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) 
 	if isLateNotification(sent.request, sent.continuation, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sent.request)
-		return sentRequestLookup{endpointMismatch: sent.endpointMismatch, continuation: sent.continuation}
+		return b.requestOfLateBlock(r, block)
 	}
 	return sent
+}
+
+// requestOfLateBlock looks up the request that r, a block of a late
+// notification on the token of a deregistration, answers: the registration of
+// the observation, if it is still active, as when the application deregisters
+// with a Do. The rest of a notification is fetched with a token of its own, so
+// it does not concern the deregistration. The rest of a response without
+// Observe would be fetched with the token that the deregistration uses, and a
+// block other than the first starts no transfer, so these are partial. Without
+// an observation, or for a whole response without Observe, it returns no
+// request, and r goes on unpaired.
+func (b *BlockWise[C]) requestOfLateBlock(r *pool.Message, block receivedBlock) sentRequestLookup {
+	request, _ := b.getSentRequestFromOutsideOrEmpty(block.token)
+	if request == nil {
+		return sentRequestLookup{}
+	}
+	if answersNoRequestInFlight(r) {
+		// As in getSentRequestOfResponse: the observation may be a later one.
+		b.cc.ReleaseMessage(request)
+		return sentRequestLookup{released: true}
+	}
+	if block.num == 0 && isObserveResponse(r) {
+		return sentRequestLookup{request: request}
+	}
+	b.cc.ReleaseMessage(request)
+	return sentRequestLookup{partial: block.num != 0 || block.more}
 }
 
 // answersNoRequestInFlight reports whether r, whose request was looked up just
@@ -6891,6 +6925,13 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		// transport finds that before block-wise transfer.
 		next(w, r)
 		return false, nil
+	}
+	if sent.partial {
+		// Handled, so that a confirmable one is acknowledged, not reset.
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d of a late notification token=%x", block.num, block.token)
+		}
+		return true, nil
 	}
 	sentRequest, endpointMismatch, continuation := sent.request, sent.endpointMismatch, sent.continuation
 	if sentRequest != nil {

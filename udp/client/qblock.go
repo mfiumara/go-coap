@@ -613,9 +613,10 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 		// (see qBlockNotificationFresher).
 		copyMsg.SetContext(context.WithValue(copyMsg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	}
-	// A piggybacked response to a deregistration is told by it (see
+	// A piggybacked response to a deregistration is told by them (see
 	// deregistration.IsLateNotification).
 	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
+	copyMsg.SetAnswersRegistration(msg.AnswersRegistration())
 	return r.enqueueLocked(copyMsg)
 }
 
@@ -680,14 +681,16 @@ func qBlockRouteUnprotectedError(queued []qBlockQueuedResponse) int {
 	return -1
 }
 
-// isQBlockRouteNotification tells a notification from a response to the
+// isQBlockRouteNotification tells a notification, also one piggybacked on the
+// ACK of a registration or of its refresh, from a response to the
 // deregistration, which may carry Observe too (see
 // deregistration.IsLateNotification), and from any other response: only a
 // success (2.xx) response is a notification (RFC 7641 §4.2), and a 2.31
 // (Continue) is a step of a Q-Block1 transfer (RFC 9177 §3.3).
 func isQBlockRouteNotification(msg *pool.Message) bool {
 	code := msg.Code()
-	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID() &&
+	return msg.HasOption(message.Observe) &&
+		(!msg.MatchedByMessageID() || msg.AnswersRegistration()) &&
 		code>>5 == 2 && code != codes.Continue
 }
 

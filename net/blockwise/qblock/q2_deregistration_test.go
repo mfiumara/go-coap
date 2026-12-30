@@ -54,10 +54,18 @@ func TestQBlock2DeregistrationAcceptsPayloadsOfPiggybackedRepresentation(t *test
 	defer client.ReleaseMessage(late)
 	require.True(t, receiver.isLateNotification(late), "before a piggybacked payload")
 
+	refreshed := newQ2DeregistrationPayload(t, client, 0, "etag", true)
+	defer client.ReleaseMessage(refreshed)
+	refreshed.SetAnswersRegistration(true)
+	outcome, err := receiver.accept(refreshed)
+	require.NoError(t, err)
+	require.Equal(t, q2Skipped, outcome, "the response to a refresh of the registration")
+	require.False(t, receiver.piggybacked)
+
 	first := newQ2DeregistrationPayload(t, client, 0, "etag", true)
 	defer client.ReleaseMessage(first)
 	require.False(t, receiver.isLateNotification(first))
-	outcome, err := receiver.accept(first)
+	outcome, err = receiver.accept(first)
 	require.NoError(t, err)
 	require.Equal(t, q2Added, outcome)
 

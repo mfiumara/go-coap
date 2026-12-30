@@ -126,6 +126,7 @@ const (
 	overflowNotFound = "4.04"
 	overflowPayload  = "payload=1"
 	overflowObserve5 = "observe=5"
+	overflowObserve6 = "observe=6"
 	overflowBody0    = "observe=7/payload=0"
 	overflowBody1    = "observe=7/payload=1"
 	overflowBody2    = "observe=7/payload=2"
@@ -213,7 +214,7 @@ func TestQBlockRouteOverflowGivesUpUnprotectedErrorsFirst(t *testing.T) {
 			got = append(got, overflowLabel(msg))
 			route.cc.ReleaseMessage(msg)
 		}
-		require.Equal(t, []string{overflowObserve5, "observe=6"}, got)
+		require.Equal(t, []string{overflowObserve5, overflowObserve6}, got)
 	})
 	t.Run("flood without Observe", func(t *testing.T) {
 		route, reported := newOverflowRoute(2)
@@ -250,6 +251,12 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 	deregistered := func(observe uint32) *pool.Message {
 		msg := overflowNotification(observe)
 		msg.SetMatchedByMessageID(true)
+		return msg
+	}
+	// refreshed is the piggybacked response to a refresh of the registration.
+	refreshed := func(observe uint32) *pool.Message {
+		msg := deregistered(observe)
+		msg.SetAnswersRegistration(true)
 		return msg
 	}
 	deregisteredPayload := func(num uint32) *pool.Message {
@@ -316,6 +323,12 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		gap  time.Duration
 		want []string
 	}{
+		{
+			name: "response to a refresh gives way to the response to a deregistration", capacity: 1,
+			queued:   []*pool.Message{refreshed(5)},
+			incoming: deregistered(6),
+			want:     []string{overflowObserve6},
+		},
 		{
 			name: "recovery payload gives way to the payloads of the freshest body", capacity: 3,
 			queued:   []*pool.Message{bodyPayload("a", 0), bodyPayload("a", 1), bodyPayload("a", 2)},
