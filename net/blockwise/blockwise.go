@@ -5577,8 +5577,9 @@ func isFetchObservationResponse(sending *sendingMessage) bool {
 // authenticated sequence number, if any (see
 // observation.SetAuthenticatedSequenceNumber), and whether the transport
 // matched that block by message ID to a request of its own. It is
-// immutable once created, so it is shared without a lock by the entry of the
-// continuation and the blocks of its transfer.
+// immutable once created, except for restarts, which has a lock of its own, so
+// it is shared without a lock by the entry of the continuation and the blocks
+// of its transfer.
 type observeContinuation struct {
 	token              message.Token
 	observation        any

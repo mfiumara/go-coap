@@ -317,9 +317,10 @@ last retransmission (`client.ErrMessageNotAcknowledged`), or rejects it with a
 Reset (`client.ErrMessageReset`), only that request fails, at once, and the
 connection stays open. If the client has sent another request for the same
 block, as the server repeated its response, the request fails once that one
-failed too, or was answered with a block that the client has already. The
-connection also stays open when the client rejects the response, e.g. as it is
-too large, while the last block of the request is not acknowledged yet. The
+failed too, or was answered in its acknowledgement with a block that the client
+has already. The connection also stays open when the client rejects the
+response, e.g. as it is too large, while the last block of the request is not
+acknowledged yet. The
 registration of an observation fails likewise, unless another notification is
 still being fetched, which may complete it, or the response is not verified yet,
 as with OSCORE Outer Block-wise: then it waits on. It does not wait for another
