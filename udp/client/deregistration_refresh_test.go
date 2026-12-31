@@ -102,9 +102,12 @@ type refreshPeer struct {
 	done       chan struct{}
 }
 
-// lateID is the message ID of what refreshPeer sends once the deregistration
-// arrived.
-const lateID = 0x7e57
+const (
+	// holdRefresh, as refreshPeer.heldID, holds the response to the refresh.
+	holdRefresh = -1
+	// holdNothing, as refreshPeer.heldID, holds no response yet.
+	holdNothing = -2
+)
 
 func newRefreshPeer(t *testing.T, script refreshScript) *refreshPeer {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -113,9 +116,9 @@ func newRefreshPeer(t *testing.T, script refreshScript) *refreshPeer {
 		refreshScript: script, conn: conn, restAsked: make(chan struct{}),
 		deregistration: make(chan struct{}), dispatched: make(chan struct{}), done: make(chan struct{}),
 	}
-	p.heldID.Store(-1)
+	p.heldID.Store(holdRefresh)
 	if script.restLate || script.restHeld || script.notification != nil {
-		p.heldID.Store(lateID)
+		p.heldID.Store(holdNothing)
 	}
 	go p.serve(t)
 	t.Cleanup(func() {
@@ -158,12 +161,12 @@ func (p *refreshPeer) serve(t *testing.T) {
 			answer = p.registration.message(t, req)
 		case observeErr == nil && observe == 0 && registrations == 1:
 			registrations++
-			p.heldID.CompareAndSwap(-1, req.MessageID())
+			p.heldID.CompareAndSwap(holdRefresh, req.MessageID())
 			answer = p.refresh.message(t, req)
 		case observeErr == nil && observe == 1:
 			close(p.deregistration)
-			if p.restLate && !p.writeLate(t, p.rest, restToken, addr) ||
-				p.notification != nil && !p.writeLate(t, p.notification, req.Token(), addr) {
+			if p.restLate && !p.writeLate(t, p.rest, restToken, req.MessageID(), addr) ||
+				p.notification != nil && !p.writeLate(t, p.notification, req.Token(), req.MessageID(), addr) {
 				return
 			}
 			<-p.dispatched
@@ -198,8 +201,14 @@ func (p *refreshPeer) write(t *testing.T, msg *pool.Message, addr *net.UDPAddr) 
 	return err == nil
 }
 
-// writeLate sends answer as a non-confirmable message with token.
-func (p *refreshPeer) writeLate(t *testing.T, answer *refreshAnswer, token message.Token, addr *net.UDPAddr) bool {
+// writeLate sends answer as a non-confirmable message with token, and holds it.
+// Its message ID is far from that of the deregistration, so that no request of
+// the client has it.
+func (p *refreshPeer) writeLate(
+	t *testing.T, answer *refreshAnswer, token message.Token, deregistrationID int32, addr *net.UDPAddr,
+) bool {
+	lateID := deregistrationID ^ 0x8000
+	p.heldID.Store(lateID)
 	req := pool.NewMessage(context.Background())
 	req.SetToken(token)
 	req.SetMessageID(lateID)
