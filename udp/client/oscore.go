@@ -173,6 +173,9 @@ type udpOSCORERequest struct {
 type udpOSCOREResponse struct {
 	digest  [sha256.Size]byte
 	expires time.Time
+	// arrival numbers the response among the confirmable ones that OSCORE
+	// verified on the connection, in the order in which they arrive.
+	arrival uint64
 	// acknowledged is set once an Empty ACK to the response was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
@@ -211,6 +214,10 @@ func setMessagePreservingControlMessage(msg *pool.Message, replacement message.M
 type oscoreOuterBlockwiseContextKey struct{}
 
 type oscoreResponseAlreadyProcessedContextKey struct{}
+
+// udpOSCOREResponseArrivalContextKey is the key of the arrival of a response in
+// its context (see udpOSCOREResponse).
+type udpOSCOREResponseArrivalContextKey struct{}
 
 func isOSCOREResponseAlreadyProcessed(resp *pool.Message) bool {
 	if resp.Context() == nil {

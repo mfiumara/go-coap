@@ -588,48 +588,62 @@ func TestOSCOREResetChangedByProcessor(t *testing.T) {
 			w.Message().SetModified(false)
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			const mid = 1234
-			changing, change, processed := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
-			s := newMixedServer(t, func(cfg *Config) {
-				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) { test.handler(w) }
-				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
-					token := req.Token()
-					cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-						handler(w, r)
-						w.Message().SetToken(token)
-						changing <- struct{}{}
-						<-change
-						test.processor(w)
-					})
-					processed <- struct{}{}
-				}
-			})
-			s.rememberResponse(codes.Content)
-			protected, exchange := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
-			s.receive(protected)
-			<-changing
-			s.receive(protected)
-			s.requireNoReply(0)
-			close(change)
-			if test.silent {
-				// A copy is ignored also while the request is handled.
-				<-processed
+		for _, contextReplaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, context replaced %v", test.name, contextReplaced), func(t *testing.T) {
+				const mid = 1234
+				changing, change, processed := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
+				s := newMixedServer(t, func(cfg *Config) {
+					cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) { test.handler(w) }
+					cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+						token := req.Token()
+						if contextReplaced {
+							req.SetContext(context.Background())
+						}
+						cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+							handler(w, r)
+							w.Message().SetToken(token)
+							changing <- struct{}{}
+							<-change
+							test.processor(w)
+						})
+						processed <- struct{}{}
+					}
+				})
+				s.rememberResponse(codes.Content)
+				protected, exchange := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
 				s.receive(protected)
-				s.requireNoReply(0)
-				return
-			}
-			first := s.reply(1)
-			require.Equal(t, test.want, first.Type)
-			if test.want == message.Acknowledgement {
-				s.requireProtected(protected, exchange, first, answer)
-			}
-			s.receive(protected)
-			again := s.reply(2)
-			require.Equal(t, test.want, again.Type)
-			require.Equal(t, first.MessageID, again.MessageID)
-			require.Equal(t, first.Payload, again.Payload)
-		})
+				<-changing
+				if !contextReplaced {
+					// Otherwise the reply of the handler is cached already.
+					s.receive(protected)
+					s.requireNoReply(0)
+				}
+				close(change)
+				if test.silent {
+					// A copy is ignored also while the request is handled.
+					<-processed
+					s.receive(protected)
+					s.requireNoReply(0)
+					return
+				}
+				first := s.reply(1)
+				require.Equal(t, test.want, first.Type)
+				if test.want == message.Acknowledgement && contextReplaced {
+					// The final reply is not cached then: a copy gets nothing.
+					s.receive(protected)
+					s.requireNoReply(1)
+					return
+				}
+				if test.want == message.Acknowledgement {
+					s.requireProtected(protected, exchange, first, answer)
+				}
+				s.receive(protected)
+				again := s.reply(2)
+				require.Equal(t, test.want, again.Type)
+				require.Equal(t, first.MessageID, again.MessageID)
+				require.Equal(t, first.Payload, again.Payload)
+			})
+		}
 	}
 }
 
@@ -872,6 +886,110 @@ func (s *mixedServer) answerGet(count int, typ message.Type, mid int32) message.
 	require.NoError(s.t, got.err)
 	require.Equal(s.t, "measured", string(got.body))
 	return response
+}
+
+// The Reset of a verified response whose handling took longer than the peer
+// keeps its message ID does not reject a later one with that message ID.
+func TestOSCOREResetIsNotOfLaterResponse(t *testing.T) {
+	const mid = 1234
+	handled, reject, rejected := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var responses atomic.Int32
+	s := newMixedServer(t, func(cfg *Config) {
+		cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+			if req.Code() != codes.Content || responses.Add(1) > 1 {
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+				return
+			}
+			go func() {
+				defer close(rejected)
+				cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+					handler(w, r)
+					close(handled)
+					<-reject
+					w.Message().SetType(message.Reset)
+					w.Message().SetCode(codes.Empty)
+				})
+			}()
+		}
+	})
+	s.answerGet(1, message.Confirmable, mid)
+	<-handled
+	written := s.session.writtenCount()
+	s.cc.oscoreMu.Lock()
+	first := s.cc.oscoreResponses[mid]
+	first.expires = time.Now().Add(-time.Second)
+	s.cc.oscoreResponses[mid] = first
+	s.cc.oscoreMu.Unlock()
+	s.cc.pendingMessagesMutex.Lock()
+	clear(s.cc.pendingMessages)
+	s.cc.pendingMessagesMutex.Unlock()
+
+	later := s.answerGet(written+1, message.Confirmable, mid)
+	s.reply(written + 2)
+	requireEmptyAck(t, s.session.lastWritten(), mid)
+	close(reject)
+	<-rejected
+	written = s.session.writtenCount()
+	s.receive(later)
+	s.reply(written + 1)
+	requireEmptyAck(t, s.session.lastWritten(), mid)
+}
+
+// An Empty ACK of a verified response that is stored late does not acknowledge a
+// later one with its message ID.
+func TestOSCOREEmptyAckIsNotOfLaterResponse(t *testing.T) {
+	const mid = 1234
+	s := newMixedServer(t, func(*Config) {})
+	receive := func(datagram string) receipt {
+		resp := s.cc.AcquireMessage(s.cc.Context())
+		defer s.cc.ReleaseMessage(resp)
+		resp.SetMessageID(mid)
+		s.cc.recordIncomingOSCOREResponse(resp, []byte(datagram))
+		return receiptOf(resp)
+	}
+	acknowledged := func(arrival uint64) bool {
+		ack := s.cc.AcquireMessage(s.cc.Context())
+		defer s.cc.ReleaseMessage(ack)
+		setEmptyAcknowledgementMessage(ack, mid)
+		require.NoError(t, s.cc.addOrderedResponseToCache(verifiedResponseID(mid), arrival, ack))
+		s.cc.oscoreMu.Lock()
+		defer s.cc.oscoreMu.Unlock()
+		return s.cc.oscoreResponses[mid].acknowledged
+	}
+	first, later := receive("first"), receive("later")
+	require.False(t, acknowledged(first.arrival))
+	require.True(t, acknowledged(later.arrival))
+}
+
+// The Reset of a request is not taken for that of another one which is handled
+// with a context derived from its context.
+func TestOSCOREResetWithContextOfAnotherRequest(t *testing.T) {
+	const mid = 1234
+	retained, other := make(chan context.Context, 1), make(chan struct{})
+	s := newMixedServer(t, func(cfg *Config) {
+		cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			if r.Type() == message.NonConfirmable {
+				close(other)
+				return
+			}
+			retained <- r.Context()
+			<-other
+			w.Message().SetType(message.Reset)
+			w.Message().SetCode(codes.Empty)
+		}
+		cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+			if req.Type() == message.NonConfirmable {
+				req.SetContext(<-retained)
+			}
+			go cc.ProcessReceivedMessageWithHandler(req, handler)
+		}
+	})
+	rejected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+	s.receive(rejected)
+	s.receive(s.request(message.NonConfirmable, mid+1, message.Token{0x03}, "public"))
+	require.Equal(t, message.Reset, s.reply(1).Type)
+	s.receive(rejected)
+	require.Equal(t, message.Reset, s.reply(2).Type)
 }
 
 // A verified response with the message ID of a verified request is another

@@ -603,6 +603,7 @@ type Conn struct {
 	oscoreRequiredResponses                       oscore.ResponseRequirements
 	oscoreRequests                                map[int32]udpOSCORERequest
 	oscoreResponses                               map[int32]udpOSCOREResponse
+	oscoreResponseArrivals                        uint64
 	oscoreObservations                            map[string]udpOSCORERequestContext
 	// oscoreObservationGeneration is the generation of the observation
 	// stored last in oscoreObservations (see storeObservationLocked).
@@ -2756,15 +2757,26 @@ func isVerifiedByOSCORE(id int32) bool {
 type receipt struct {
 	// id is the number of the message (see receivedMessageID).
 	id int32
-	// arrival numbers a request that OSCORE verified, and is zero for any other
-	// message (see udpOSCORERequestContext).
+	// arrival numbers a request that OSCORE verified (see
+	// udpOSCORERequestContext), or a confirmable response that it verified (see
+	// udpOSCOREResponse), and is zero for any other message.
 	arrival uint64
 	mark    duplicateMark
 }
 
+// receiptContextKey is the key of a *receipt in the context of a message while
+// it is handled: handleRequest corrects it if a processor replaced
+// the context before.
+type receiptContextKey struct{}
+
 func receiptOf(req *pool.Message) receipt {
-	request, _ := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
-	return receipt{id: receivedMessageID(req), arrival: request.arrival}
+	received := receipt{id: receivedMessageID(req)}
+	if request, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext); ok {
+		received.arrival = request.arrival
+	} else if arrival, ok := req.Context().Value(udpOSCOREResponseArrivalContextKey{}).(uint64); ok {
+		received.arrival = arrival
+	}
+	return received
 }
 
 // getResponseFromCache uses the number of the peer's message (see
@@ -2801,7 +2813,7 @@ func (cc *Conn) addVerifiedResponseToCache(requestContext context.Context, mid i
 }
 
 // addOrderedResponseToCache is addResponseToCache for the response to a message
-// with the arrival order, which is zero unless OSCORE verified a request.
+// with the arrival order (see receipt).
 func (cc *Conn) addOrderedResponseToCache(reqID int32, order uint64, resp *pool.Message) error {
 	receivedAt := cc.pendingReceivedAt(reqID, time.Now())
 	if cc.oscoreProcessor == nil || !isVerifiedByOSCORE(reqID) {
@@ -3060,9 +3072,10 @@ type responseContext struct {
 	responseHandled bool
 	qResponse       bool
 	cacheResponse   bool
-	// contextReplaced is set when a processor replaced the context of the
-	// request, which then no longer tells that OSCORE verified it.
-	contextReplaced bool
+	// recordsReset is set when only processResponse can tell which message is
+	// rejected with a Reset: a processor replaced the context of the request more
+	// than once, or runs the handler in its own way.
+	recordsReset bool
 	// reqControlMessage is the control message of the datagram that carried the request.
 	reqControlMessage *coapNet.ControlMessage
 }
@@ -3074,7 +3087,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 	if err := cc.setResponse(ctx, w); err != nil {
 		return err
 	}
-	if ctx.contextReplaced && ctx.reqType == message.Confirmable {
+	if ctx.recordsReset && ctx.reqType == message.Confirmable {
 		// Otherwise the final reply is recorded, which a processor may still
 		// change (see processReceivedMessageWithHandler).
 		cc.recordOSCOREReset(ctx.reqID, ctx.arrival, isReset(w.Message()))
@@ -3364,7 +3377,10 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	cacheResponse := !hasOSCOREContext(req.Context())
 	reqControlMessage := req.ControlMessage()
-	contextReplaced := receivedMessageID(req) != received.id
+	recordsReset := receivedMessageID(req) != received.id
+	if handled, ok := req.Context().Value(receiptContextKey{}).(*receipt); ok {
+		*handled, recordsReset = received, false
+	}
 	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
@@ -3377,7 +3393,7 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 		responseHandled: responseHandled,
 		qResponse:       qResponse,
 		cacheResponse:   cacheResponse,
-		contextReplaced: contextReplaced,
+		recordsReset:    recordsReset,
 
 		reqControlMessage: reqControlMessage,
 	}, w)
@@ -3480,6 +3496,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	reqObserve, reqObserveErr := req.Observe()
 	received := receiptOf(req)
+	var handled *receipt
 	defer func() {
 		cc.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	}()
@@ -3489,6 +3506,10 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 	}
 	if cc.oscoreProcessor != nil {
 		ctx = context.WithValue(ctx, repeatedReplyContextKey{}, new(repeatedReply))
+		// Also for a non-confirmable message, whose context may be derived from
+		// that of another one.
+		handled = &receipt{id: received.id, arrival: received.arrival}
+		ctx = context.WithValue(ctx, receiptContextKey{}, handled)
 	}
 	req.SetContext(ctx)
 	request := handlerRequest{
@@ -3531,9 +3552,9 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 	// a reserved class would fail to be sent as an unprotected request on an
 	// endpoint with OSCORE, and that failure closes the connection.
 	replaceReservedClassReply(w, isRequestCode(reqCode), cc.RemoteAddr(), cc.errors)
-	if reqType == message.Confirmable {
+	if handled != nil && reqType == message.Confirmable {
 		// A processor may have set, replaced or dropped a Reset.
-		cc.recordOSCOREReset(received.id, received.arrival, isReset(w.Message()))
+		cc.recordOSCOREReset(handled.id, handled.arrival, isReset(w.Message()))
 	}
 	// A response with code Empty is no response: a Confirmable request is
 	// then acknowledged with an Empty ACK, and the response may follow.
@@ -4381,7 +4402,7 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 		return true
 	}
 	if protectedConfirmable {
-		cc.recordIncomingOSCOREResponse(req.MessageID(), datagram)
+		cc.recordIncomingOSCOREResponse(req, datagram)
 	}
 	return false
 }
@@ -4478,16 +4499,22 @@ func (cc *Conn) upsertReplyControlInformation(msg *pool.Message, request *coapNe
 	msg.UpsertControlMessage(reply)
 }
 
-func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
+// recordIncomingOSCOREResponse remembers resp, a confirmable response that
+// OSCORE verified, to recognize its copies, and tells resp its arrival.
+func (cc *Conn) recordIncomingOSCOREResponse(resp *pool.Message, datagram []byte) {
 	cc.oscoreMu.Lock()
+	cc.oscoreResponseArrivals++
+	arrival := cc.oscoreResponseArrivals
 	if cc.oscoreResponses == nil {
 		cc.oscoreResponses = make(map[int32]udpOSCOREResponse)
 	}
-	cc.oscoreResponses[mid] = udpOSCOREResponse{
+	cc.oscoreResponses[resp.MessageID()] = udpOSCOREResponse{
 		digest:  sha256.Sum256(datagram),
 		expires: time.Now().Add(ExchangeLifetime),
+		arrival: arrival,
 	}
 	cc.oscoreMu.Unlock()
+	resp.SetContext(context.WithValue(resp.Context(), udpOSCOREResponseArrivalContextKey{}, arrival))
 }
 
 // recordOSCOREReplyLocked records that a reply to the message id, a number that
@@ -4498,7 +4525,7 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 // another arrival, is not the reply to it. The caller holds oscoreMu.
 func (cc *Conn) recordOSCOREReplyLocked(id int32, arrival uint64, emptyAck bool) {
 	mid := id - verifiedResponseID(0)
-	if response, ok := cc.oscoreResponses[mid]; ok && emptyAck {
+	if response, ok := cc.oscoreResponses[mid]; ok && response.arrival == arrival && emptyAck {
 		response.acknowledged = true
 		cc.oscoreResponses[mid] = response
 	}
@@ -4517,7 +4544,8 @@ func isReset(m *pool.Message) bool {
 
 // recordOSCOREReset records, as recordOSCOREReplyLocked does for a reply,
 // whether the confirmable message id is rejected with a Reset. The Reset is not
-// cached: it is built anew for a copy of the message.
+// cached: it is built anew for a copy of the message. A later message with that
+// message ID, which has another arrival, is not rejected with it.
 func (cc *Conn) recordOSCOREReset(id int32, arrival uint64, rejected bool) {
 	if cc.oscoreProcessor == nil || !isVerifiedByOSCORE(id) {
 		return
@@ -4525,7 +4553,7 @@ func (cc *Conn) recordOSCOREReset(id int32, arrival uint64, rejected bool) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	mid := id - verifiedResponseID(0)
-	if response, ok := cc.oscoreResponses[mid]; ok {
+	if response, ok := cc.oscoreResponses[mid]; ok && response.arrival == arrival {
 		response.rejected = rejected
 		cc.oscoreResponses[mid] = response
 	}
