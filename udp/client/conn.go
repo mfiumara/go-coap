@@ -3317,8 +3317,8 @@ func (cc *Conn) handleResponseWriteError(err error) {
 }
 
 // handleHandlerWriteError handles err, if any, with which the write of the
-// message of a handler failed.
-func (cc *Conn) handleHandlerWriteError(err error) {
+// message of a handler, with ctx, failed.
+func (cc *Conn) handleHandlerWriteError(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 	case errors.Is(err, oscore.ErrOSCORERequired):
@@ -3326,8 +3326,24 @@ func (cc *Conn) handleHandlerWriteError(err error) {
 		// ended: only that message is not sent.
 		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 	default:
+		if coapNet.IsDroppedResponseError(err) {
+			// The connection stays open.
+			blockwise.EndContinuation(ctx, err)
+		} else {
+			cc.failContinuation(ctx, err)
+		}
 		cc.handleResponseWriteError(err)
 	}
+}
+
+// failContinuation tells the request whose next block, a request with ctx,
+// failed with err that the connection is about to be closed for err. An error
+// that only tells that the connection was closed already is not the reason.
+func (cc *Conn) failContinuation(ctx context.Context, err error) {
+	if cc.Context().Err() != nil && coapNet.IsCancelOrCloseError(err) {
+		return
+	}
+	blockwise.FailContinuation(ctx, err)
 }
 
 func (cc *Conn) closeConnection() {
@@ -3520,7 +3536,8 @@ func (cc *Conn) processHandlerResponse(
 	// Keep a control message the handler set on its own message.
 	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
 	beforeWrite()
-	cc.handleHandlerWriteError(cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite))
+	err := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite)
+	cc.handleHandlerWriteError(w.Message().Context(), err)
 }
 
 func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite func()) error {
@@ -3631,8 +3648,10 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 				cc.debugf("udp: Block2 continuation dropped: token=%v err=%v", continuation.Token(), err)
 				return
 			}
+			err = fmt.Errorf("cannot write Block2 continuation request: %w", err)
+			cc.failContinuation(requestContext, err)
 			cc.closeConnection()
-			cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
+			cc.errors(err)
 			return
 		}
 		// The handler has returned, so track the post-write callbacks on their own.
@@ -4758,6 +4777,8 @@ func (cc *Conn) reportMidHandlerMessageError(key int32, value *midElement, err e
 func (cc *Conn) removeFailedMidHandler(key int32, value *midElement, err error) {
 	if cc.removeMidHandlerIfCurrent(key, value) {
 		value.runCleanup()
+		// A transmission before may have reached the peer.
+		err = requestnotsent.MaybeSent(err)
 		// Before the writer learns of it: it may close the connection, and the
 		// request that waits for the response must return err.
 		value.endContinuation(err)

@@ -1586,6 +1586,8 @@ type continuationEnd struct {
 	// request is the request, or nil when it is not counted.
 	request *blockRequest
 	end     func(error)
+	// fail ends only the wait for the response, or is nil when nothing waits.
+	fail func(error)
 }
 
 // answeredRequestKey is the key of the blockRequest that a received response
@@ -1624,13 +1626,28 @@ func withContinuationEnd(ctx context.Context, end continuationEnd) context.Conte
 // that may not be authentic, and only once the rest of no other response to it
 // is fetched: that one may still complete it. While another request for the same
 // block may still be answered, the transfer goes on, unless err tells that the
-// request was not sent, as a client.RequestNotSentError.
+// request was not sent, as a client.RequestNotSentError. The error returned
+// does not wrap that one, as the requests before were sent.
 func EndContinuation(ctx context.Context, err error) {
 	if ctx == nil || err == nil {
 		return
 	}
 	if end, ok := ctx.Value(continuationEndKey{}).(continuationEnd); ok {
 		end.end(err)
+	}
+}
+
+// FailContinuation is EndContinuation for a transport that closes the
+// connection as the request with ctx failed. No other request will be answered
+// then, so the Do or the registration that waits for the response returns err
+// also when the transfer went on, or another request for the block is pending.
+// The transport calls it before it closes the connection.
+func FailContinuation(ctx context.Context, err error) {
+	if ctx == nil || err == nil {
+		return
+	}
+	if end, ok := ctx.Value(continuationEndKey{}).(continuationEnd); ok && end.fail != nil {
+		end.fail(requestnotsent.MaybeSent(err))
 	}
 }
 
@@ -5346,7 +5363,7 @@ func (b *BlockWise[C]) registrationWaitFailer(token message.Token) func(error) {
 func (b *BlockWise[C]) failedUploadEnder(r *pool.Message, exchangeKey blockwiseKey, element *cache.Element[*sendingMessage], fail func(error)) continuationEnd {
 	sending := element.Data()
 	request := sending.block1.requests.add(r.Context(), sending.block1.start)
-	return continuationEnd{request: request, end: func(err error) {
+	return continuationEnd{request: request, fail: fail, end: func(err error) {
 		sending.mutex.Lock()
 		ends := request.failed(err) && !sending.answered
 		if ends && sending.local && !sending.trackedRequest {
@@ -5354,7 +5371,7 @@ func (b *BlockWise[C]) failedUploadEnder(r *pool.Message, exchangeKey blockwiseK
 		}
 		sending.mutex.Unlock()
 		if ends && fail != nil {
-			fail(err)
+			fail(requestnotsent.MaybeSent(err))
 		}
 	}}
 }
@@ -8451,13 +8468,14 @@ func (b *BlockWise[C]) failedContinuationEnder(r *pool.Message, mg *messageGuard
 	if requests := continuingRequests(mg, block, sentRequest); requests != nil {
 		request = requests.add(r.Context(), offset)
 	}
-	return continuationEnd{request: request, end: func(err error) {
+	return continuationEnd{request: request, fail: fail, end: func(err error) {
 		if request != nil && !request.failed(err) || mg != nil && (mg.completed.Load() || mg.replaced.Load()) {
 			return
 		}
 		if current := cachedReceivedMessageGuardByToken(b, block.exchangeKey); current != nil && current != mg && !current.answersNoRequestInFlight() {
 			return
 		}
+		err = requestnotsent.MaybeSent(err)
 		if block.continuation != nil {
 			if !unverified {
 				err = &unansweredContinuationError{err: err}

@@ -169,7 +169,10 @@ func TestEndContinuationNotSent(t *testing.T) {
 	require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
 	EndContinuation(second.Context(), errNotSent)
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
-	require.ErrorIs(t, requireRegistrationResult(t, done).err, errNotSent)
+	err := requireRegistrationResult(t, done).err
+	require.ErrorIs(t, err, errNotSent)
+	var notSent *requestnotsent.Error
+	require.NotErrorAs(t, err, &notSent, "the registration was sent")
 }
 
 // The registration goes on while the rest of another notification is fetched:
