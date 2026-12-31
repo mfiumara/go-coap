@@ -308,8 +308,8 @@ the two attempts returns a `*net/client.RequestNotSentError`. A message size
 error on a datagram write, which a connected socket also reports for an ICMP
 "fragmentation needed" or "packet too big" left pending by an earlier
 datagram, is retried once as well; if the retry fails, the datagram itself is
-too large: a request fails at once, and a failed response write does not close
-the session.
+too large: a request, or the block-wise request that the datagram continues,
+fails at once, and the session stays open, as after a failed response write.
 
 A block-wise request fails as any other one, also after its first block: when
 the peer does not acknowledge the request with, or for, the next block after its

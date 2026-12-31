@@ -3648,10 +3648,7 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 				cc.debugf("udp: Block2 continuation dropped: token=%v err=%v", continuation.Token(), err)
 				return
 			}
-			err = fmt.Errorf("cannot write Block2 continuation request: %w", err)
-			cc.failContinuation(requestContext, err)
-			cc.closeConnection()
-			cc.errors(err)
+			cc.handleHandlerWriteError(requestContext, fmt.Errorf("cannot write Block2 continuation request: %w", err))
 			return
 		}
 		// The handler has returned, so track the post-write callbacks on their own.

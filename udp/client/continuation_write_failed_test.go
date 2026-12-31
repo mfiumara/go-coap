@@ -45,11 +45,14 @@ func TestFailedFirstWriteOfContinuation(t *testing.T) {
 		name    string
 		upload  bool
 		observe bool
+		// block2 makes the request ask for the size of the response blocks.
+		block2 bool
 	}{
 		{name: message.Block1.String(), upload: true},
 		{name: message.Block2.String()},
 		{name: "Block1 of a registration", upload: true, observe: true},
 		{name: "Block2 of a registration", observe: true},
+		{name: "Block1 of a request with Block2", upload: true, block2: true},
 	} {
 		run := func(name string, fail func(c *unansweredClient), check func(t *testing.T, err error)) {
 			t.Run(tc.name+" "+name, func(t *testing.T) {
@@ -57,6 +60,9 @@ func TestFailedFirstWriteOfContinuation(t *testing.T) {
 				send := c.do
 				if tc.observe {
 					send = c.observe
+				}
+				if tc.block2 {
+					send = withBlock2(send)
 				}
 				done := c.start(0x01, tc.upload, send)
 				c.written(1)
@@ -80,19 +86,65 @@ func TestFailedFirstWriteOfContinuation(t *testing.T) {
 	}
 }
 
+// withBlock2 returns send for a request that also carries Block2: then its next
+// Block1 blocks are written asynchronously, as the requests for Block2 blocks.
+func withBlock2(send func(*pool.Message) error) func(*pool.Message) error {
+	return func(req *pool.Message) error {
+		value, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 0, false)
+		if err != nil {
+			return err
+		}
+		req.SetOptionUint32(message.Block2, value)
+		return send(req)
+	}
+}
+
 // The next block that is too large to be sent fails only its request.
 func TestTooLargeBlockFailsRequest(t *testing.T) {
 	if !errMessageSizeKeepsConn {
 		t.Skip("the error of a too large datagram is not recognized")
 	}
-	c := newUnansweredClient(t)
-	done := c.start(0x01, true, c.do)
-	c.written(1)
-	c.session.setWriteError(errMessageSize)
-	c.answerFirstBlock(true)
-	require.ErrorIs(t, c.result(done), errMessageSize)
-	c.session.setWriteError(nil)
-	c.requireUsable(2, false)
+	for _, tc := range []struct {
+		name   string
+		upload bool
+		block2 bool
+	}{
+		{name: message.Block1.String(), upload: true},
+		{name: message.Block2.String()},
+		{name: "Block1 of a request with Block2", upload: true, block2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnansweredClient(t)
+			send := c.do
+			if tc.block2 {
+				send = withBlock2(send)
+			}
+			done := c.start(0x01, tc.upload, send)
+			c.written(1)
+			c.session.setWriteError(errMessageSize)
+			c.answerFirstBlock(tc.upload)
+			require.ErrorIs(t, c.result(done), errMessageSize)
+			// The connection would be closed before the error is reported.
+			require.ErrorIs(t, <-c.reported, errMessageSize)
+			c.session.setWriteError(nil)
+			c.requireUsable(2, false)
+			require.Empty(t, c.reported, "the error is reported once")
+		})
+	}
+}
+
+// A request whose connection the application closes during the transfer tells
+// that, not that the write of a block failed.
+func TestClosedConnectionDuringTransfer(t *testing.T) {
+	for _, upload := range []bool{false, true} {
+		t.Run(map[bool]string{false: message.Block2.String(), true: message.Block1.String()}[upload], func(t *testing.T) {
+			c := newUnansweredClient(t)
+			done := c.start(0x01, upload, c.do)
+			c.replyBlock(c.written(1), upload)
+			require.NoError(t, c.cc.Close())
+			require.EqualError(t, c.result(done), "connection was closed: context canceled")
+		})
+	}
 }
 
 // When the connection is closed for the write of a block that failed, no other
