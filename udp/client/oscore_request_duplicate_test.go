@@ -365,8 +365,9 @@ func TestOSCORERequestCopyDuringStoreGetsReply(t *testing.T) {
 }
 
 // rememberResponse caches a response to an earlier verified request with the
-// message ID mid.
-func (s *mixedServer) rememberResponse(mid int32, code codes.Code) {
+// message ID of the test's request.
+func (s *mixedServer) rememberResponse(code codes.Code) {
+	const mid = 1234
 	s.t.Helper()
 	resp := pool.NewMessage(context.Background())
 	resp.SetMessage(message.Message{Code: code, Type: message.Acknowledgement, MessageID: mid})
@@ -384,7 +385,7 @@ func TestOSCORERequestCopyGetsNoEarlierResponse(t *testing.T) {
 		for _, earlier := range []codes.Code{codes.Content, codes.Empty} {
 			t.Run(name+" "+earlier.String(), func(t *testing.T) {
 				s := newMixedServer(t, func(*Config) {}, opts...)
-				s.rememberResponse(mid, earlier)
+				s.rememberResponse(earlier)
 				protected, exchange := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "wait"))
 				s.receive(protected)
 				require.Eventually(t, func() bool { return s.calls.Load() == 1 }, 5*time.Second, time.Millisecond)
@@ -405,7 +406,7 @@ func TestOSCORERequestCopyGetsNoEarlierResponse(t *testing.T) {
 func TestOSCORERejectedRequestCopyGetsRejection(t *testing.T) {
 	const mid = 1234
 	s := newMixedServer(t, func(*Config) {})
-	s.rememberResponse(mid, codes.Content)
+	s.rememberResponse(codes.Content)
 	request := s.request(message.Confirmable, mid, message.Token{0x02}, "private")
 	request.Options = append(request.Options, message.Option{ID: unknownInnerCriticalOptions[0], Value: []byte{1}})
 	protected, exchange := s.protect(request)
@@ -502,14 +503,147 @@ func TestOSCORERequestCopyGetsChangedReply(t *testing.T) {
 	}
 }
 
+// blockingBody is a body whose first Read waits until it is released.
+type blockingBody struct {
+	*strings.Reader
+	reading, release chan struct{}
+}
+
+func (b *blockingBody) Read(p []byte) (int, error) {
+	select {
+	case <-b.release:
+	default:
+		b.reading <- struct{}{}
+		<-b.release
+	}
+	return b.Reader.Read(p)
+}
+
+// A plaintext reply whose body blocks while it is stored does not hold up the
+// protected messages, nor the check of expired records, which one goroutine
+// does for all connections of a server.
+func TestOSCOREPlaintextReplyStoredWithoutLock(t *testing.T) {
+	body := &blockingBody{Reader: strings.NewReader("slow"), reading: make(chan struct{}), release: make(chan struct{})}
+	s := newMixedServer(t, func(cfg *Config) {
+		handler := cfg.Handler
+		cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			if path, err := r.Path(); err == nil && path == "/slow" {
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, body))
+				return
+			}
+			handler(w, r)
+		}
+		cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+			go cc.ProcessReceivedMessageWithHandler(req, handler)
+		}
+	})
+	plaintext := s.request(message.Confirmable, 1234, message.Token{0x01}, "slow")
+	s.receive(plaintext)
+	<-body.reading
+	done := make(chan struct{})
+	protected, exchange := s.protect(s.request(message.Confirmable, 1235, message.Token{0x02}, "private"))
+	datagram := s.datagram(protected)
+	go func() {
+		defer close(done)
+		s.cc.CheckExpirations(time.Now())
+		_ = s.cc.Process(nil, datagram)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(body.release)
+		t.Fatal("the connection waits for the body")
+	}
+	s.requireProtected(protected, exchange, s.reply(1), "/private")
+	close(body.release)
+	s.requirePlaintext(plaintext, s.reply(2), "slow")
+}
+
+// A copy of a verified request gets what its original got, also when a
+// processor changed the reply of the handler from or to a Reset. It gets nothing
+// while the processor runs, and never the reply to an earlier request with its
+// message ID.
+func TestOSCOREResetChangedByProcessor(t *testing.T) {
+	const answer = "answer"
+	reset := func(w *responsewriter.ResponseWriter[*Conn]) {
+		w.Message().SetType(message.Reset)
+		w.Message().SetCode(codes.Empty)
+		w.Message().SetToken(nil)
+		w.Message().ResetOptionsTo(nil)
+		w.Message().SetBody(nil)
+	}
+	content := func(w *responsewriter.ResponseWriter[*Conn]) {
+		w.Message().SetType(message.Acknowledgement)
+		_ = w.SetResponse(codes.Content, message.TextPlain, strings.NewReader(answer))
+	}
+	for _, test := range []struct {
+		name               string
+		handler, processor func(w *responsewriter.ResponseWriter[*Conn])
+		want               message.Type
+		silent             bool
+	}{
+		{name: "Reset replaced", handler: reset, processor: content, want: message.Acknowledgement},
+		{name: "Reset set", handler: content, processor: reset, want: message.Reset},
+		{name: "Reset dropped", handler: reset, silent: true, processor: func(w *responsewriter.ResponseWriter[*Conn]) {
+			w.Message().SetModified(false)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const mid = 1234
+			changing, change, processed := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
+			s := newMixedServer(t, func(cfg *Config) {
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) { test.handler(w) }
+				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+					token := req.Token()
+					cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+						handler(w, r)
+						w.Message().SetToken(token)
+						changing <- struct{}{}
+						<-change
+						test.processor(w)
+					})
+					processed <- struct{}{}
+				}
+			})
+			s.rememberResponse(codes.Content)
+			protected, exchange := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+			s.receive(protected)
+			<-changing
+			s.receive(protected)
+			s.requireNoReply(0)
+			close(change)
+			if test.silent {
+				// A copy is ignored also while the request is handled.
+				<-processed
+				s.receive(protected)
+				s.requireNoReply(0)
+				return
+			}
+			first := s.reply(1)
+			require.Equal(t, test.want, first.Type)
+			if test.want == message.Acknowledgement {
+				s.requireProtected(protected, exchange, first, answer)
+			}
+			s.receive(protected)
+			again := s.reply(2)
+			require.Equal(t, test.want, again.Type)
+			require.Equal(t, first.MessageID, again.MessageID)
+			require.Equal(t, first.Payload, again.Payload)
+		})
+	}
+}
+
 // A copy of a verified request that the application rejected with a Reset gets
 // the Reset again, and not the reply to an earlier request with its message ID.
 func TestOSCORERejectedRequestCopyGetsReset(t *testing.T) {
 	const mid = 1234
-	for _, earlier := range []bool{false, true} {
-		t.Run(fmt.Sprintf("earlier=%t", earlier), func(t *testing.T) {
+	for name, earlier := range map[string]bool{"alone": false, "after an earlier request": true, "context replaced": false} {
+		t.Run(name, func(t *testing.T) {
 			handled := atomic.NewInt32(0)
 			s := newMixedServer(t, func(cfg *Config) {
+				if name == "context replaced" {
+					replaceContext(cfg)
+				}
 				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 					handled.Add(1)
 					w.Message().SetType(message.Reset)
@@ -517,7 +651,7 @@ func TestOSCORERejectedRequestCopyGetsReset(t *testing.T) {
 				}
 			})
 			if earlier {
-				s.rememberResponse(mid, codes.Content)
+				s.rememberResponse(codes.Content)
 			}
 			protected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
 			for i := range 3 {

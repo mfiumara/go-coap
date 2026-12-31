@@ -159,7 +159,7 @@ type udpOSCORERequest struct {
 	inFlight bool
 	// arrival is that of the request (see udpOSCORERequestContext).
 	arrival uint64
-	// replied is set once the reply to this request was cached, or rejected is. Until then the
+	// replied is set once the reply to this request was cached. Until then the
 	// cache may hold the reply to an earlier request with its message ID.
 	replied bool
 	// acknowledged is set once an Empty ACK to the request was cached, so
@@ -906,11 +906,14 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte, 
 		return false, fmt.Errorf("%w: Message ID reused for different protected request",
 			oscore.ErrInvalidOSCOREMessage)
 	}
-	if cached.inFlight || !cached.replied {
+	if cached.inFlight {
 		return true, nil
 	}
 	if cached.rejected {
 		return true, cc.repeatReset(req)
+	}
+	if !cached.replied {
+		return true, nil
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }

@@ -16,6 +16,8 @@ type MessageCache interface {
 	Load(key string, msg *pool.Message) (bool, error)
 	// Store must retain an independent representation; the message may be released
 	// or reused as soon as Store returns.
+	// It may be called with a lock of the connection held, so it must not call
+	// methods of the connection, nor wait for anything that does.
 	Store(key string, msg *pool.Message) error
 	CheckExpirations(time.Time)
 }
