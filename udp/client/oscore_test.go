@@ -3522,15 +3522,22 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 	require.Equal(t, message.Reset, rejection.Type())
 	require.Equal(t, codes.Empty, rejection.Code())
 	require.Equal(t, int32(mid), rejection.MessageID())
-	// It was not acknowledged, so its retransmission is not either, also not
-	// when a plaintext message with its Message ID was.
-	require.NoError(t, cc.Process(nil, datagram))
+	// Its retransmission gets the Reset again, also when a plaintext message
+	// with its Message ID was acknowledged.
+	requireResetAgain := func(count int) {
+		require.NoError(t, cc.Process(nil, datagram))
+		require.Equal(t, count, session.writtenCount())
+		again := session.lastWritten()
+		require.Equal(t, message.Reset, again.Type())
+		require.Equal(t, codes.Empty, again.Code())
+		require.Equal(t, int32(mid), again.MessageID())
+	}
+	requireResetAgain(2)
 	ack := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(ack)
 	setEmptyAcknowledgementMessage(ack, mid)
 	require.NoError(t, cc.addResponseToCache(mid, ack))
-	require.NoError(t, cc.Process(nil, datagram))
-	require.Equal(t, 1, session.writtenCount())
+	requireResetAgain(3)
 }
 
 // unknownInnerCriticalOptions are critical options that no layer knows. OSCORE

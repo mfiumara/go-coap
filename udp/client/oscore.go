@@ -159,12 +159,15 @@ type udpOSCORERequest struct {
 	inFlight bool
 	// arrival is that of the request (see udpOSCORERequestContext).
 	arrival uint64
-	// replied is set once the reply to this request was cached. Until then the
+	// replied is set once the reply to this request was cached, or rejected is. Until then the
 	// cache may hold the reply to an earlier request with its message ID.
 	replied bool
 	// acknowledged is set once an Empty ACK to the request was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
+	// rejected is set once the request, a confirmable one, was rejected with a
+	// Reset, which a copy gets again.
+	rejected bool
 }
 
 type udpOSCOREResponse struct {
@@ -173,6 +176,9 @@ type udpOSCOREResponse struct {
 	// acknowledged is set once an Empty ACK to the response was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
+	// rejected is set once the response, a confirmable one, was rejected with a
+	// Reset, which a copy gets again.
+	rejected bool
 }
 
 func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
@@ -902,6 +908,9 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte, 
 	}
 	if cached.inFlight || !cached.replied {
 		return true, nil
+	}
+	if cached.rejected {
+		return true, cc.repeatReset(req)
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }

@@ -502,6 +502,45 @@ func TestOSCORERequestCopyGetsChangedReply(t *testing.T) {
 	}
 }
 
+// A copy of a verified request that the application rejected with a Reset gets
+// the Reset again, and not the reply to an earlier request with its message ID.
+func TestOSCORERejectedRequestCopyGetsReset(t *testing.T) {
+	const mid = 1234
+	for _, earlier := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlier=%t", earlier), func(t *testing.T) {
+			handled := atomic.NewInt32(0)
+			s := newMixedServer(t, func(cfg *Config) {
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					handled.Add(1)
+					w.Message().SetType(message.Reset)
+					w.Message().SetCode(codes.Empty)
+				}
+			})
+			if earlier {
+				s.rememberResponse(mid, codes.Content)
+			}
+			protected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+			for i := range 3 {
+				s.receive(protected)
+				reset := s.reply(i + 1)
+				require.Equal(t, message.Reset, reset.Type)
+				require.Equal(t, codes.Empty, reset.Code)
+				require.Equal(t, int32(mid), reset.MessageID)
+				require.Empty(t, reset.Token)
+			}
+			require.Equal(t, int32(1), handled.Load())
+
+			// A copy of a non-confirmable one is ignored.
+			protected, _ = s.protect(s.request(message.NonConfirmable, mid+1, message.Token{0x03}, "private"))
+			s.receive(protected)
+			require.Equal(t, message.Reset, s.reply(4).Type)
+			s.receive(protected)
+			s.requireNoReply(4)
+			require.Equal(t, int32(2), handled.Load())
+		})
+	}
+}
+
 // The callbacks after the write also run for a reply that is sent again.
 func TestAfterWriteOfRepeatedResponse(t *testing.T) {
 	calls := atomic.NewInt32(0)

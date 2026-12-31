@@ -3064,7 +3064,18 @@ type responseContext struct {
 
 const cannotCacheResponseError = "cannot cache response"
 
+// processResponse prepares the response in w to a received message.
 func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	if err := cc.setResponse(ctx, w); err != nil {
+		return err
+	}
+	if ctx.reqType == message.Confirmable && w.Message().IsModified() && w.Message().Type() == message.Reset {
+		cc.recordOSCOREReset(ctx.reqID, ctx.arrival)
+	}
+	return nil
+}
+
+func (cc *Conn) setResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
 	if isRequestClassCode(w.Message().Code()) {
 		return cc.processRequestClassResponse(ctx, w)
 	}
@@ -4392,7 +4403,22 @@ func (cc *Conn) processIncomingOSCOREResponseRetransmission(req *pool.Message, d
 		protocolErr := fmt.Errorf("%w: Message ID reused for different protected response", oscore.ErrInvalidOSCOREMessage)
 		return true, errors.Join(protocolErr, ackErr)
 	}
+	if cached.rejected {
+		return true, cc.repeatReset(req)
+	}
 	return true, cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
+}
+
+// repeatReset sends the Reset that rejected the confirmable message req again,
+// for a copy of req (RFC 7252 section 4.5).
+func (cc *Conn) repeatReset(req *pool.Message) error {
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Empty)
+	resp.SetType(message.Reset)
+	resp.SetMessageID(req.MessageID())
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
+	return cc.session.WriteMessage(resp)
 }
 
 // retransmitCachedOSCOREAcknowledgment sends the Empty ACK to a retransmitted
@@ -4466,6 +4492,27 @@ func (cc *Conn) recordOSCOREReplyLocked(id int32, arrival uint64, emptyAck bool)
 	if request, ok := cc.oscoreRequests[mid]; ok && request.arrival == arrival {
 		request.replied = true
 		request.acknowledged = emptyAck
+		cc.oscoreRequests[mid] = request
+	}
+}
+
+// recordOSCOREReset records, as recordOSCOREReplyLocked does for a reply, that
+// the confirmable message id is rejected with a Reset. The Reset is not cached:
+// it is built anew for a copy of the message.
+func (cc *Conn) recordOSCOREReset(id int32, arrival uint64) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	mid := id - verifiedResponseID(0)
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.rejected = true
+		cc.oscoreResponses[mid] = response
+	}
+	mid = id - verifiedMessageID(0)
+	if request, ok := cc.oscoreRequests[mid]; ok && request.arrival == arrival {
+		request.replied, request.rejected = true, true
 		cc.oscoreRequests[mid] = request
 	}
 }
