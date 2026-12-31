@@ -503,6 +503,72 @@ func TestOSCORERequestCopyGetsChangedReply(t *testing.T) {
 	}
 }
 
+// A reply that a processor drops is not cached, also when the processor replaces
+// the context of the request only for the handler.
+func TestOSCOREDroppedReplyIsNotCached(t *testing.T) {
+	s := newMixedServer(t, func(cfg *Config) {
+		cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+			cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				r.SetContext(context.Background())
+				handler(w, r)
+				w.Message().SetModified(false)
+			})
+		}
+	})
+	protected, _ := s.protect(s.request(message.Confirmable, 1234, message.Token{0x02}, "private"))
+	for range 2 {
+		s.receive(protected)
+		s.requireNoReply(0)
+	}
+	require.Equal(t, int32(1), s.calls.Load())
+}
+
+// The Empty ACK that the handler sets itself is sent again to a copy of a verified
+// request, also when a processor replaced the context.
+func TestOSCOREExplicitEmptyAckIsRepeated(t *testing.T) {
+	const mid = 1234
+	for _, contextReplaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("context replaced %v", contextReplaced), func(t *testing.T) {
+			s := newMixedServer(t, func(cfg *Config) {
+				if contextReplaced {
+					replaceContext(cfg)
+				}
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					w.Message().SetCode(codes.Empty)
+				}
+			})
+			protected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+			for i := range 2 {
+				s.receive(protected)
+				s.reply(i + 1)
+				requireEmptyAck(t, s.session.lastWritten(), mid)
+			}
+		})
+	}
+}
+
+// A connection without OSCORE that handles a message with the context of a
+// protected request of another connection leaves the receipt of that one alone.
+func TestOSCOREReceiptOfAnotherConnection(t *testing.T) {
+	const mid = 1234
+	other := newMixedServer(t, func(cfg *Config) { cfg.OSCORE = nil })
+	s := newMixedServer(t, func(cfg *Config) {
+		cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			forwarded := other.cc.AcquireMessage(r.Context())
+			forwarded.SetMessage(other.request(message.Confirmable, mid+1, message.Token{0x03}, "public"))
+			other.cc.ProcessReceivedMessage(forwarded)
+			w.Message().SetType(message.Reset)
+			w.Message().SetCode(codes.Empty)
+		}
+	})
+	rejected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+	for i := range 2 {
+		s.receive(rejected)
+		require.Equal(t, message.Reset, s.reply(i+1).Type)
+	}
+	other.reply(1)
+}
+
 // blockingBody is a body whose first Read waits until it is released.
 type blockingBody struct {
 	*strings.Reader
@@ -613,11 +679,9 @@ func TestOSCOREResetChangedByProcessor(t *testing.T) {
 				protected, exchange := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
 				s.receive(protected)
 				<-changing
-				if !contextReplaced {
-					// Otherwise the reply of the handler is cached already.
-					s.receive(protected)
-					s.requireNoReply(0)
-				}
+				// The reply of the handler, not protected yet, is not cached.
+				s.receive(protected)
+				s.requireNoReply(0)
 				close(change)
 				if test.silent {
 					// A copy is ignored also while the request is handled.
@@ -990,6 +1054,53 @@ func TestOSCOREResetWithContextOfAnotherRequest(t *testing.T) {
 	require.Equal(t, message.Reset, s.reply(1).Type)
 	s.receive(rejected)
 	require.Equal(t, message.Reset, s.reply(2).Type)
+}
+
+// A copy of a plaintext request that is handled with the context of a protected
+// one with its message ID changes nothing for the latter.
+func TestOSCOREPlaintextCopyWithContextOfProtectedRequest(t *testing.T) {
+	const mid = 1234
+	for _, rejected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected=%t", rejected), func(t *testing.T) {
+			retained := make(chan context.Context, 1)
+			s := newMixedServer(t, func(cfg *Config) {
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+					if r.Token().String() != (message.Token{0x02}).String() {
+						return
+					}
+					retained <- r.Context()
+					if rejected {
+						w.Message().SetType(message.Reset)
+						w.Message().SetCode(codes.Empty)
+						return
+					}
+					_ = w.SetResponse(codes.Content, message.TextPlain, strings.NewReader("private"))
+				}
+				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+					select {
+					case ctx := <-retained:
+						req.SetContext(ctx)
+					default:
+					}
+					cc.ProcessReceivedMessageWithHandler(req, handler)
+				}
+			})
+			plaintext := s.request(message.Confirmable, mid, message.Token{0x01}, "public")
+			s.receive(plaintext)
+			require.Equal(t, codes.Empty, s.reply(1).Code)
+			protected, _ := s.protect(s.request(message.Confirmable, mid, message.Token{0x02}, "private"))
+			s.receive(protected)
+			reply := s.reply(2)
+			require.Equal(t, rejected, reply.Type == message.Reset)
+			s.receive(plaintext)
+			require.Equal(t, codes.Empty, s.reply(3).Code)
+			s.receive(protected)
+			again := s.reply(4)
+			require.Equal(t, reply.Type, again.Type)
+			require.Equal(t, reply.Code, again.Code)
+			require.Equal(t, reply.Payload, again.Payload)
+		})
+	}
 }
 
 // A verified response with the message ID of a verified request is another

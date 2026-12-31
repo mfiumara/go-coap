@@ -2769,6 +2769,15 @@ type receipt struct {
 // the context before.
 type receiptContextKey struct{}
 
+// handledReceipt returns the receipt of the message that was handled with ctx,
+// or received if ctx has none.
+func handledReceipt(ctx context.Context, received receipt) receipt {
+	if handled, ok := ctx.Value(receiptContextKey{}).(*receipt); ok {
+		return *handled
+	}
+	return received
+}
+
 func receiptOf(req *pool.Message) receipt {
 	received := receipt{id: receivedMessageID(req)}
 	if request, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext); ok {
@@ -3187,7 +3196,8 @@ func (cc *Conn) writeEmptyAcknowledgement(ctx responseContext) error {
 	ack.SetToken(nil)
 	ack.ResetOptionsTo(nil)
 	ack.SetBody(nil)
-	if err := cc.cacheResponseIfRequested(ctx.cacheResponse, ctx, cannotCacheResponseError, ack); err != nil {
+	// An Empty ACK is never protected.
+	if err := cc.cacheResponseIfRequested(true, ctx, cannotCacheResponseError, ack); err != nil {
 		return err
 	}
 	cc.upsertReplyControlInformation(ack, ctx.reqControlMessage)
@@ -3237,7 +3247,7 @@ func (cc *Conn) processPongOrResetResponse(ctx responseContext, w *responsewrite
 	// so a retransmission of the CON request gets it again without invoking
 	// the handler (RFC 7252 §4.5).
 	setEmptyAcknowledgement(ctx.reqMessageID, w)
-	return cc.cacheResponseIfRequested(ctx.cacheResponse, ctx, cannotCacheResponseError, w.Message())
+	return cc.cacheResponseIfRequested(true, ctx, cannotCacheResponseError, w.Message())
 }
 
 func (cc *Conn) sendRegularResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
@@ -3349,6 +3359,12 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	// The flag stays set: deregistration.IsLateNotification reads it while
 	// the message is handled. Reset clears it when the message is reused.
 	matchedMessageID := req.MatchedByMessageID()
+	// Also for a duplicate, whose reply is recorded after the handler returned.
+	// Without OSCORE, the receipt can only be of a message of another connection.
+	recordsReset := receivedMessageID(req) != received.id
+	if handled, ok := req.Context().Value(receiptContextKey{}).(*receipt); ok && cc.oscoreProcessor != nil {
+		*handled, recordsReset = received, false
+	}
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work
@@ -3375,12 +3391,10 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 		cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", reqCode, reqType, reqMid, req.Token(), matchedMessageID)
 	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
-	cacheResponse := !hasOSCOREContext(req.Context())
+	// The response to a request that OSCORE verified is cached once it is
+	// protected (see processHandlerResponse), whatever the context is now.
+	cacheResponse := !hasOSCOREContext(req.Context()) && (!reqIsRequest || !isVerifiedByOSCORE(received.id))
 	reqControlMessage := req.ControlMessage()
-	recordsReset := receivedMessageID(req) != received.id
-	if handled, ok := req.Context().Value(receiptContextKey{}).(*receipt); ok {
-		*handled, recordsReset = received, false
-	}
 	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
@@ -3516,6 +3530,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		code:       reqCode,
 		typ:        reqType,
 		messageID:  reqMessageID,
+		received:   received,
 		token:      reqToken,
 		qResponse:  qResponse,
 		observe:    reqObserve,
@@ -3579,6 +3594,7 @@ type handlerRequest struct {
 	code       codes.Code
 	typ        message.Type
 	messageID  int32
+	received   receipt
 	token      message.Token
 	qResponse  bool
 	observe    uint32
@@ -3620,7 +3636,8 @@ func (cc *Conn) processHandlerResponse(
 	if hasOSCOREContext(requestContext) && shouldCacheResponse(req.typ, w.Message()) {
 		w.Message().UpsertType(message.Confirmable)
 		cc.upsertMessageID(w.Message())
-		if err := cc.addVerifiedResponseToCache(requestContext, req.messageID, w.Message()); err != nil {
+		received := handledReceipt(requestContext, req.received)
+		if err := cc.addOrderedResponseToCache(received.id, received.arrival, w.Message()); err != nil {
 			cc.closeConnection()
 			cc.errors(fmt.Errorf("cannot cache protected response: %w", err))
 			return
