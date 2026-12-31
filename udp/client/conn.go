@@ -364,13 +364,15 @@ func (m *midElement) carriesTokenOf(r *pool.Message) bool {
 // markAnswer records on r, which has the message ID of m, whether the message
 // of m is a registration, or asks for the next block of the response to one,
 // so that a deregistration sent since does not take r (see
-// deregistration.IsLateNotification).
+// deregistration.IsLateNotification). It keeps the mark of a response that
+// OSCORE verified as such: its message ID is not protected.
 func (m *midElement) markAnswer(r *pool.Message) {
 	m.private.Lock()
 	defer m.private.Unlock()
 	msg := m.private.msg
-	r.SetAnswersRegistration(msg != nil &&
-		(deregistration.IsRegistration(msg) || blockwise.ContinuationAnswersRegistration(msg.Context())))
+	if msg != nil && (deregistration.IsRegistration(msg) || blockwise.ContinuationAnswersRegistration(msg.Context())) {
+		r.SetAnswersRegistration(true)
+	}
 }
 
 // answeredByPiggybackedResponse reports whether r, an ACK with a response

@@ -157,6 +157,10 @@ type tcpOSCORERegistrationState struct {
 	// released reports that the observation has ended at the client, as
 	// tcpOSCOREExchange.released does.
 	released atomic.Bool
+	// accepted is set once a response with Observe answered the registration.
+	// A response without Observe refuses it before that, and ends the
+	// observation after.
+	accepted atomic.Bool
 }
 
 // tcpOSCOREResponseWait tells when a response verified with the exchange of an
@@ -249,6 +253,22 @@ func (w tcpOSCOREResponseWait) Expired() bool {
 // observationinstance.WithRegistrationAnswer).
 func (w tcpOSCOREResponseWait) AnswersRegistration() bool {
 	return w.request == nil && !w.usedCancelExchange
+}
+
+// markAnswer records on response, bound to w, whether it refuses the
+// registration, or the refresh of one, that it answers. The message keeps that
+// also when a processor replaces its context.
+func (w tcpOSCOREResponseWait) markAnswer(response *pool.Message, hasObserve bool) {
+	if !w.AnswersRegistration() || w.registration == nil {
+		return
+	}
+	if hasObserve {
+		w.registration.accepted.Store(true)
+		return
+	}
+	if !w.registration.accepted.Load() {
+		response.SetAnswersRegistration(true)
+	}
 }
 
 // deadlinePassed reports whether deadline, if there is one, has passed, as
@@ -1007,13 +1027,9 @@ func (cc *Conn) startTCPOSCORECancellationExpiryLocked(key string, exchange osco
 	cc.oscoreExchanges[key] = current
 }
 
-// withTCPOSCOREResponseWait returns ctx, of a response with key verified with
-// the registration of exchange or with its cancellation, marked with when it
-// answers no request in flight (see tcpOSCOREResponseWait), and with the
-// observation it was verified for, if known.
-func (cc *Conn) withTCPOSCOREResponseWait(
-	ctx context.Context, key string, exchange tcpOSCOREExchange, usedCancelExchange bool,
-) context.Context {
+// tcpOSCOREResponseWaitFor returns the wait of a response with key verified
+// with the registration of exchange or with its cancellation.
+func (cc *Conn) tcpOSCOREResponseWaitFor(key string, exchange tcpOSCOREExchange, usedCancelExchange bool) tcpOSCOREResponseWait {
 	wait := tcpOSCOREResponseWait{
 		registration:       exchange.registration,
 		owner:              exchange.owner,
@@ -1024,10 +1040,19 @@ func (cc *Conn) withTCPOSCOREResponseWait(
 		wait.observations = cc.observationHandler
 		wait.token = message.Token(key)
 	}
-	return wait.bind(ctx)
+	return wait
 }
 
-// bind returns ctx, of a response, bound to w.
+// bindResponse binds response to w, and marks it when it refuses the
+// registration (see markAnswer).
+func (w tcpOSCOREResponseWait) bindResponse(response *pool.Message, hasObserve bool) {
+	response.SetContext(w.bind(response.Context()))
+	w.markAnswer(response, hasObserve)
+}
+
+// bind returns ctx, of a response, marked with when the response answers no
+// request in flight (see tcpOSCOREResponseWait), and with the observation it
+// was verified for, if known.
 func (w tcpOSCOREResponseWait) bind(ctx context.Context) context.Context {
 	ctx = observationinstance.WithExchange(ctx, w)
 	ctx = context.WithValue(ctx, tcpOSCOREResponseWaitKey{}, w)
@@ -1118,9 +1143,9 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 	}
 	response.SetMessage(plaintext)
 	if exchange.observe || usedCancelExchange {
-		response.SetContext(cc.withTCPOSCOREResponseWait(response.Context(), key, exchange, usedCancelExchange))
+		cc.tcpOSCOREResponseWaitFor(key, exchange, usedCancelExchange).bindResponse(response, hasObserve)
 	} else if exchange.wait != nil {
-		response.SetContext(exchange.wait.bind(response.Context()))
+		exchange.wait.bindResponse(response, hasObserve)
 	}
 	if hasObserve && len(responseOption.PartialIV) > 0 {
 		observation.SetAuthenticatedSequenceNumber(response, oscore.PartialIVNumber(responseOption.PartialIV))

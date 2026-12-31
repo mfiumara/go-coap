@@ -671,8 +671,8 @@ func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }
 
-// SetAnswersRegistration stores transient transport state for a message with
-// the message ID of an Observe registration.
+// SetAnswersRegistration stores transient transport state for a message that
+// answers an Observe registration (see AnswersRegistration).
 func (r *Message) SetAnswersRegistration(answers bool) {
 	r.answersRegistration = answers
 }
@@ -681,8 +681,11 @@ func (r *Message) SetAnswersRegistration(answers bool) {
 // this message to by message ID registers an observation or refreshes its
 // registration (RFC 7641 section 3.3.1), or asks for the next block of the
 // response to such a request: the message then does not answer a
-// later deregistration with the same token. Like MatchedByMessageID, it is set
-// on receipt, and Reset clears it.
+// later deregistration with the same token. With OSCORE it also reports that
+// for a response that refuses such a request and that was verified with the
+// exchange of it, e.g. a separate response. Without OSCORE a separate response
+// cannot be told so. Like MatchedByMessageID, it is set on receipt, and Reset
+// clears it.
 func (r *Message) AnswersRegistration() bool {
 	return r.answersRegistration
 }

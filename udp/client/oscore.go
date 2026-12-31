@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
@@ -49,9 +50,26 @@ type udpOSCOREExchange struct {
 	registration *udpOSCORERegistration
 }
 
-// udpOSCORERegistration identifies an Observe registration by its address, so
-// it must not be of size zero.
-type udpOSCORERegistration struct{ _ byte }
+// udpOSCORERegistration identifies an Observe registration, or a refresh of it,
+// by its address.
+type udpOSCORERegistration struct {
+	// accepted is set once a response with Observe answered it. A response
+	// without Observe refuses it before that, and ends the observation after.
+	accepted atomic.Bool
+}
+
+// markAnswer records on resp, verified with the exchange of r or of a
+// continuation of a response to it, whether it refuses r. The message keeps
+// that also when a processor or a Q-Block route replaces its context.
+func (r *udpOSCORERegistration) markAnswer(resp *pool.Message, hasObserve bool) {
+	if hasObserve {
+		r.accepted.Store(true)
+		return
+	}
+	if !r.accepted.Load() {
+		resp.SetAnswersRegistration(true)
+	}
+}
 
 // oscoreRegistrationContextKey is the key of the *udpOSCORERegistration that a
 // response answers, in the context of the response.
@@ -636,6 +654,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	setMessagePreservingControlMessage(resp, plaintext)
 	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	if exchange.registration != nil && !usedCancelExchange {
+		exchange.registration.markAnswer(resp, hasObserve)
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
 			oscoreRegistrationContextKey{}, exchange.registration,

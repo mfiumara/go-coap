@@ -21,7 +21,10 @@
 // as a late notification (see pool.Message.AnswersRegistration). Only the
 // first such acknowledgement is matched. Without Observe, as when the server
 // refused the refresh, a duplicate of it, or a separate response to the
-// refresh, cannot be told from the response to the deregistration. The rest of
+// refresh, cannot be told from the response to the deregistration, unless
+// OSCORE protects it: it is verified with the exchange of the refresh, and
+// marked too, also over TCP. A response without Observe that follows an accepted
+// registration ends the observation, and completes a deregistration. The rest of
 // a response in blocks counts as matched to the refresh when it is piggybacked
 // on the acknowledgement of a request for it. Once the first block of another
 // response comes, it takes the place of an unfinished response to the refresh.
