@@ -556,7 +556,14 @@ func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (boo
 func (s *q2BodyReceiver[C]) skipOtherBody(response *pool.Message, sequence uint32, sequenceErr error, terminal bool) bool {
 	switch {
 	case deregistration.IsRequest(s.req):
-		if !s.replaceableByDeregistration() || !q2StartsRepresentation(response) {
+		if !s.replaceableByDeregistration() {
+			// A payload on the token of a request for blocks of this body
+			// (see bodyTokens) is no rest of another response: the body
+			// changed at the server and cannot be completed.
+			_, current := s.bodyTokens[string(response.Token())]
+			return !current
+		}
+		if !q2StartsRepresentation(response) {
 			return true
 		}
 	case s.observePresent:

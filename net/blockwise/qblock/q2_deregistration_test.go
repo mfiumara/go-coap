@@ -249,3 +249,47 @@ func TestQBlockDeregistrationSkipsRestOfResponseToRefresh(t *testing.T) {
 		}
 	}
 }
+
+// TestQBlock2DeregistrationFailsWhenBodyChangesDuringRecovery checks that a
+// payload of another body, received on the token of a request for the missing
+// payloads of the response to a deregistration, fails the transfer at once, as
+// for any other request, while one on the token of the deregistration is
+// skipped.
+func TestQBlock2DeregistrationFailsWhenBodyChangesDuringRecovery(t *testing.T) {
+	client := newTestClient()
+	engine := New(client, nil)
+	defer engine.CloseQBlockTransfers()
+	request := client.AcquireMessage(context.Background())
+	defer client.ReleaseMessage(request)
+	request.SetCode(codes.FETCH)
+	request.SetToken(message.Token("observe"))
+	request.SetObserve(1)
+	receiver := q2BodyReceiver[*testClient]{
+		b: engine, req: request, exchange: &qObserveExchange{}, szx: SZX16, maxSZX: SZX16, requestedSet: -1,
+	}
+	payload := func(num int64, etag, token string) *pool.Message {
+		msg := newQ2DeregistrationPayload(t, client, num, etag, false)
+		t.Cleanup(func() { client.ReleaseMessage(msg) })
+		msg.Remove(message.Observe)
+		msg.SetToken(message.Token(token))
+		return msg
+	}
+
+	outcome, err := receiver.accept(payload(0, "b", "observe"))
+	require.NoError(t, err)
+	require.Equal(t, q2Added, outcome)
+	receiver.rememberBodyToken(message.Token("recovery"))
+
+	for num := range int64(2) {
+		outcome, err = receiver.accept(payload(num, "c", "observe"))
+		require.NoError(t, err)
+		require.Equal(t, q2Skipped, outcome, "payload %d on the token of the deregistration", num)
+	}
+	outcome, err = receiver.accept(payload(1, "b", "recovery"))
+	require.NoError(t, err)
+	require.Equal(t, q2Added, outcome, "a payload of the same body")
+	for num := range int64(3) {
+		_, err = receiver.accept(payload(num, "c", "recovery"))
+		require.ErrorIs(t, err, ErrQBlockConflict, "payload %d on the token of a request for blocks", num)
+	}
+}
