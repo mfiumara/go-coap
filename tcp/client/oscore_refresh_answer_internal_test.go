@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,14 +15,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// refresh sends the registration of the observation of p again, and returns
-// its exchange.
-func (p *tcpOSCOREObservePeer) refresh(t *testing.T) oscore.Exchange {
+const (
+	// deregisteredBody is the response to a deregistration, and
+	// deregisteredBlock the first block of one in blocks.
+	deregisteredBody  = "deregistered"
+	deregisteredBlock = "deregistered-der"
+)
+
+// refresh sends the registration of the observation of p again, changed by
+// set, and returns its exchange.
+func (p *tcpOSCOREObservePeer) refresh(t *testing.T, set ...func(req *pool.Message)) oscore.Exchange {
 	t.Helper()
 	req, err := p.cc.NewObserveRequest(context.Background(), "/owned")
 	require.NoError(t, err)
 	defer p.cc.ReleaseMessage(req)
 	req.SetToken(p.token)
+	for _, f := range set {
+		f(req)
+	}
 	require.NoError(t, p.cc.WriteMessage(req))
 	request, exchange := p.request(t)
 	observe, err := request.Options.Observe()
@@ -91,12 +103,92 @@ func TestTCPOSCORERefusalOfRefreshDoesNotAnswerDeregistration(t *testing.T) {
 				}
 				p.refuse(t, refreshed, options)
 				p.requireNoFrame(t, "the refusal was continued")
-				msg, err := p.lateResponse(exchange, "deregistered", nil)
+				msg, err := p.lateResponse(exchange, deregisteredBody, nil)
 				require.NoError(t, err)
 				p.cc.ProcessReceivedMessage(msg)
-				wait(t, "deregistered")
+				wait(t, deregisteredBody)
 			})
 		}
+	}
+}
+
+// The deregistration does not take the refusal of the refresh either when that
+// was verified before the deregistration was sent and is handled after it, or
+// when the response to the deregistration comes in blocks.
+func TestTCPOSCOREDeregistrationAfterRefusalOfRefreshGetsItsResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// early verifies the refusal before the deregistration is sent,
+		// otherwise the response to the deregistration comes in blocks.
+		early      bool
+		deregister deregisterFunc
+	}{
+		{"refusal verified before, Do", true, deregisterWithDo},
+		{"refusal verified before, Cancel", true, deregisterWithCancel},
+		{"response in blocks, Do", false, deregisterWithDo},
+		{"response in blocks, Cancel", false, deregisterWithCancel},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, _, hold, held := newTCPOSCOREHoldingBlockwisePeer(t)
+			obs := p.observe(t)
+			refreshed := p.refresh(t)
+			if tt.early {
+				hold.Store(true)
+				p.refuse(t, refreshed, nil)
+				hold.Store(false)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			wait := tt.deregister(ctx, t, p, obs)
+			_, exchange := p.request(t)
+			if tt.early {
+				p.cc.ProcessReceivedMessageWithHandler(<-held, p.cc.handle)
+				msg, err := p.lateResponse(exchange, deregisteredBody, nil)
+				require.NoError(t, err)
+				p.cc.ProcessReceivedMessage(msg)
+				wait(t, deregisteredBody)
+				return
+			}
+			p.refuse(t, refreshed, nil)
+			p.dispatchBlock(t, exchange, deregisteredBlock, 0, true)
+			p.dispatchBlock(t, p.requestBlock(t, 1), deregisteredBlock, 1, true)
+			p.dispatchBlock(t, p.requestBlock(t, 2), deregisteredBody, 2, false)
+			wait(t, deregisteredBlock+deregisteredBlock+deregisteredBody)
+		})
+	}
+}
+
+// The refresh of a FETCH observation is sent in Block1 blocks, and so is the
+// deregistration by Cancel. The refusal of the refresh, whenever it arrives,
+// neither ends that upload nor answers the deregistration.
+func TestTCPOSCORERefusalOfRefreshKeepsUploadOfDeregistration(t *testing.T) {
+	for uploaded := range int64(3) {
+		t.Run(fmt.Sprintf("block %d", uploaded), func(t *testing.T) {
+			p, _ := newTCPOSCOREBlockwisePeer(t)
+			obs := p.observeFetch(t)
+			upload := func(exchange oscore.Exchange, from, to int64) oscore.Exchange {
+				for num := from; num < to; num++ {
+					p.cc.ProcessReceivedMessage(p.lateContinue(t, exchange, num))
+					exchange = p.uploadBlock(t, num+1)
+				}
+				return exchange
+			}
+			refreshed := upload(p.refresh(t, func(req *pool.Message) {
+				req.SetCode(codes.FETCH)
+				req.SetContentFormat(message.TextPlain)
+				req.SetBody(strings.NewReader(strings.Repeat("x", 40)))
+			}), 0, 2)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			wait := deregisterWithCancel(ctx, t, p, obs)
+			exchange := upload(p.uploadBlock(t, 0), 0, uploaded)
+			p.refuse(t, refreshed, nil)
+			exchange = upload(exchange, uploaded, 2)
+			msg, err := p.lateResponse(exchange, deregisteredBody, nil)
+			require.NoError(t, err)
+			p.cc.ProcessReceivedMessage(msg)
+			wait(t, deregisteredBody)
+		})
 	}
 }
 
@@ -115,10 +207,10 @@ func TestTCPOSCORERestOfRefusalOfRefreshDoesNotAnswerDeregistration(t *testing.T
 			wait := deregister(ctx, t, p, obs)
 			_, exchange := p.request(t)
 			p.cc.ProcessReceivedMessageWithHandler(rest, p.cc.handle)
-			msg, err := p.lateResponse(exchange, "deregistered", nil)
+			msg, err := p.lateResponse(exchange, deregisteredBody, nil)
 			require.NoError(t, err)
 			p.cc.ProcessReceivedMessage(msg)
-			wait(t, "deregistered")
+			wait(t, deregisteredBody)
 		})
 	}
 }

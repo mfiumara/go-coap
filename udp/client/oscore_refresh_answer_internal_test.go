@@ -28,9 +28,8 @@ const (
 // and returns its exchange. The request is acknowledged with an Empty ACK.
 func (p *oscoreObservePeer) refresh(t *testing.T, set ...func(req *pool.Message)) oscore.Exchange {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), deregisterTimeout)
-	defer cancel()
-	req, err := p.cc.NewObserveRequest(ctx, "/owned")
+	// The rest of a request in blocks is sent after refresh returned.
+	req, err := p.cc.NewObserveRequest(context.Background(), "/owned")
 	require.NoError(t, err)
 	defer p.cc.ReleaseMessage(req)
 	req.SetToken(p.token)
@@ -47,13 +46,47 @@ func (p *oscoreObservePeer) refresh(t *testing.T, set ...func(req *pool.Message)
 	return exchange
 }
 
+// refreshUpload is refresh with a FETCH request that is sent in three Block1
+// blocks. It returns the exchange of the last one.
+func (p *oscoreObservePeer) refreshUpload(t *testing.T) oscore.Exchange {
+	t.Helper()
+	exchange := p.refresh(t, func(req *pool.Message) {
+		req.SetCode(codes.FETCH)
+		req.SetContentFormat(message.TextPlain)
+		req.SetBody(strings.NewReader(strings.Repeat("x", 40)))
+	})
+	for num := range int64(2) {
+		value, err := blockwise.EncodeBlockOption(blockwise.SZX16, num, true)
+		require.NoError(t, err)
+		acknowledged := pool.NewMessage(context.Background())
+		acknowledged.SetOptionUint32(message.Block1, value)
+		p.process(t, p.respond(t, exchange, codes.Continue, message.NonConfirmable, acknowledged.Options(), ""))
+		var request message.Message
+		request, exchange = p.request(t)
+		value, err = request.Options.GetUint32(message.Block1)
+		require.NoError(t, err)
+		_, got, _, err := blockwise.DecodeBlockOption(value)
+		require.NoError(t, err)
+		require.Equal(t, num+1, got)
+	}
+	return exchange
+}
+
 // refuse returns the datagram of a separate response to exchange that refuses
 // it: an error without Observe.
 func (p *oscoreObservePeer) refuse(t *testing.T, exchange oscore.Exchange, typ message.Type, options message.Options, payload string) []byte {
 	t.Helper()
+	return p.respond(t, exchange, codes.NotFound, typ, options, payload)
+}
+
+// respond returns the datagram of a separate response to exchange.
+func (p *oscoreObservePeer) respond(
+	t *testing.T, exchange oscore.Exchange, code codes.Code, typ message.Type, options message.Options, payload string,
+) []byte {
+	t.Helper()
 	p.messageID++
 	protected, err := p.server.ProtectResponseWithPartialIV(message.Message{
-		Code: codes.NotFound, Type: typ, MessageID: p.messageID, Token: p.token, Options: options, Payload: []byte(payload),
+		Code: code, Type: typ, MessageID: p.messageID, Token: p.token, Options: options, Payload: []byte(payload),
 	}, exchange)
 	require.NoError(t, err)
 	wire := pool.NewMessage(context.Background())
@@ -209,6 +242,59 @@ func TestOSCORESeparateRefusalOfRefreshDoesNotAnswerDeregistration(t *testing.T)
 				}
 				p.process(t, p.protect(t, exchange, typ, options, deregistered))
 				wait(t, deregistered)
+				p.requireNoErrors(t)
+			})
+		})
+	}
+}
+
+// The deregistration does not take the refusal of the refresh either when that
+// was verified before the deregistration was sent and is handled after it, when
+// the response to the deregistration comes in blocks, or when the refresh was
+// sent in blocks.
+func TestOSCOREDeregistrationAfterRefusalOfRefreshGetsItsResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// early verifies the refusal before the deregistration is sent.
+		early bool
+		// blocks sends the response to the deregistration in blocks.
+		blocks  bool
+		refresh func(p *oscoreObservePeer, t *testing.T) oscore.Exchange
+	}{
+		{name: "refusal verified before", early: true},
+		{name: "response in blocks", blocks: true},
+		{name: "refresh in blocks", refresh: (*oscoreObservePeer).refreshUpload},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			forEachDeregistration(t, func(t *testing.T, deregister deregisterFunc, typ message.Type) {
+				p := newOSCOREObservePeer(t)
+				var refreshed oscore.Exchange
+				if tt.refresh != nil {
+					refreshed = tt.refresh(p, t)
+				} else {
+					refreshed = p.refresh(t)
+				}
+				refusal := p.refuse(t, refreshed, typ, nil, refusedRest)
+				var handle func()
+				if tt.early {
+					handle = p.verify(t, refusal)
+				}
+				wait := deregister(t, p)
+				_, exchange := p.request(t)
+				if !tt.early {
+					handle = p.verify(t, refusal)
+				}
+				handle()
+				body := deregistered
+				if tt.blocks {
+					p.process(t, p.block(t, exchange, typ, canceledBlock, 0, true))
+					p.process(t, p.block(t, p.requestBlock(t, 1), typ, canceledBlock, 1, true))
+					p.process(t, p.block(t, p.requestBlock(t, 2), typ, deregistered, 2, false))
+					body = canceledBlock + canceledBlock + deregistered
+				} else {
+					p.process(t, p.protect(t, exchange, typ, nil, deregistered))
+				}
+				wait(t, body)
 				p.requireNoErrors(t)
 			})
 		})
