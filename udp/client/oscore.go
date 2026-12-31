@@ -58,15 +58,11 @@ type udpOSCORERegistration struct {
 	accepted atomic.Bool
 }
 
-// markAnswer records on resp, verified with the exchange of r or of a
+// markRefusal records on resp, verified with the exchange of r or of a
 // continuation of a response to it, whether it refuses r. The message keeps
 // that also when a processor or a Q-Block route replaces its context.
-func (r *udpOSCORERegistration) markAnswer(resp *pool.Message, hasObserve bool) {
-	if hasObserve {
-		r.accepted.Store(true)
-		return
-	}
-	if !r.accepted.Load() {
+func (r *udpOSCORERegistration) markRefusal(resp *pool.Message, hasObserve bool) {
+	if !hasObserve && !r.accepted.Load() {
 		resp.SetAnswersRegistration(true)
 	}
 }
@@ -645,6 +641,12 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		return fmt.Errorf("decode OSCORE response option: %w", err)
 	}
 	hasObserve := plaintext.Options.HasOption(message.Observe)
+	if hasObserve && exchange.registration != nil && !usedCancelExchange {
+		// Before the exchange is updated, so that a final response handled
+		// concurrently, which ends that exchange, finds the registration
+		// accepted.
+		exchange.registration.accepted.Store(true)
+	}
 	if err := cc.updateOSCOREExchangeResponse(key, exchange, usedCancelExchange, hasObserve, plaintext.Options); err != nil {
 		return err
 	}
@@ -654,7 +656,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	setMessagePreservingControlMessage(resp, plaintext)
 	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	if exchange.registration != nil && !usedCancelExchange {
-		exchange.registration.markAnswer(resp, hasObserve)
+		exchange.registration.markRefusal(resp, hasObserve)
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
 			oscoreRegistrationContextKey{}, exchange.registration,

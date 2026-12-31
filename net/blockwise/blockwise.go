@@ -6309,19 +6309,14 @@ func receivedMessageSendingKey(exchangeKey, sendingKey blockwiseKey) blockwiseKe
 	return sendingKey
 }
 
-// getOrCreateReceivedMessageGuard returns the transfer under exchangeKey, or
-// starts one with r. sending is the entry that the started transfer belongs to,
-// or nil (see sendingOfBlock): it is removed when the transfer expires, unless
-// another entry, e.g. of a later request with the token, replaced it.
-func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
-	r *pool.Message,
-	exchangeKey, matchingKey, sendingKey blockwiseKey,
-	sending *cache.Element[*sendingMessage],
-	validUntil time.Time,
-	registrationRequest *pool.Message,
-	startsDeregistration bool,
-) (*messageGuard, bool, error) {
-	mg, found, errA := b.adoptableReceivedMessageGuard(r, exchangeKey, startsDeregistration)
+// getOrCreateReceivedMessageGuard returns the transfer that r, with block,
+// continues, or starts one with r. block.sending is the entry that the started
+// transfer belongs to, or nil (see sendingOfBlock): it is removed when the
+// transfer expires, unless another entry, e.g. of a later request with the
+// token, replaced it.
+func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, block receivedBlock, validUntil time.Time) (*messageGuard, bool, error) {
+	exchangeKey, matchingKey, sending := block.exchangeKey, block.matchingKey, block.sending
+	mg, found, errA := b.adoptableReceivedMessageGuard(r, exchangeKey, block.startsDeregistration)
 	if errA != nil {
 		return nil, false, errA
 	}
@@ -6345,7 +6340,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	msg.SetMatchedByMessageID(r.MatchedByMessageID())
 	msg.SetAnswersRegistration(r.AnswersRegistration())
 	identity := blockProtectionIdentityFor(r)
-	mg = newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
+	mg = newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, block.sendingKey), identity)
 	firstBlock := r.Context()
 	mg.firstBlockReleased = func() bool { return answersNoRequestInFlightContext(firstBlock) }
 	mg.answersRegistration = observationinstance.AnswersRegistration(firstBlock)
@@ -6356,7 +6351,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 		b.cc.ReleaseMessage(msg)
 		return nil, false, err
 	}
-	mg.fetchEnded = beginRegistrationFetch(r, registrationRequest)
+	mg.fetchEnded = beginRegistrationFetch(r, block.registrationRequest)
 	_, loaded, err := b.receivingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(mg, validUntil, func(d *messageGuard) {
 		if d == nil {
 			return
@@ -6380,7 +6375,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 		}
 		// Another block stored a transfer since the lookup above: look it
 		// up again, as it may not be one that r continues.
-		return b.getOrCreateReceivedMessageGuard(r, exchangeKey, matchingKey, sendingKey, sending, validUntil, registrationRequest, startsDeregistration)
+		return b.getOrCreateReceivedMessageGuard(r, block, validUntil)
 	}
 	if !matchingKey.isZero() {
 		b.block1Transfers.insert(exchangeKey, mg, block1Position{
@@ -6400,10 +6395,7 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 	locked := false
 	if mg == nil {
 		var err error
-		mg, locked, err = b.getOrCreateReceivedMessageGuard(
-			r, block.exchangeKey, block.matchingKey, block.sendingKey, block.sending, validUntil, block.registrationRequest,
-			block.startsDeregistration,
-		)
+		mg, locked, err = b.getOrCreateReceivedMessageGuard(r, block, validUntil)
 		if err != nil {
 			return nil, nil, err
 		}
