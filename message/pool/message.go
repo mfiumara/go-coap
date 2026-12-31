@@ -679,7 +679,8 @@ func (r *Message) SetAnswersRegistration(answers bool) {
 
 // AnswersRegistration reports whether the request that the transport matched
 // this message to by message ID registers an observation or refreshes its
-// registration (RFC 7641 section 3.3.1): the message then does not answer a
+// registration (RFC 7641 section 3.3.1), or asks for the next block of the
+// response to such a request: the message then does not answer a
 // later deregistration with the same token. Like MatchedByMessageID, it is set
 // on receipt, and Reset clears it.
 func (r *Message) AnswersRegistration() bool {

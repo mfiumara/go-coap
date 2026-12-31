@@ -362,12 +362,15 @@ func (m *midElement) carriesTokenOf(r *pool.Message) bool {
 }
 
 // markAnswer records on r, which has the message ID of m, whether the message
-// of m is a registration, so that a deregistration sent since does not take r
-// (see deregistration.IsLateNotification).
+// of m is a registration, or asks for the next block of the response to one,
+// so that a deregistration sent since does not take r (see
+// deregistration.IsLateNotification).
 func (m *midElement) markAnswer(r *pool.Message) {
 	m.private.Lock()
 	defer m.private.Unlock()
-	r.SetAnswersRegistration(m.private.msg != nil && deregistration.IsRegistration(m.private.msg))
+	msg := m.private.msg
+	r.SetAnswersRegistration(msg != nil &&
+		(deregistration.IsRegistration(msg) || blockwise.ContinuationAnswersRegistration(msg.Context())))
 }
 
 // answeredByPiggybackedResponse reports whether r, an ACK with a response

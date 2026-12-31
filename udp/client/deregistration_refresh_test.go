@@ -25,6 +25,8 @@ const (
 	registeredBody      = "registered"
 	refreshNotification = "refreshed"
 	deregisteredBody    = "deregistered"
+	// refreshedRest is the rest of a response in blocks.
+	refreshedRest = "bbbbb"
 )
 
 // refreshAnswer describes a piggybacked response of refreshPeer.
@@ -75,6 +77,8 @@ type refreshScript struct {
 	// restLate it is a separate response sent once the deregistration arrived.
 	rest     *refreshAnswer
 	restLate bool
+	// restHeld holds the response to that request.
+	restHeld bool
 	// notification is sent on the token of the observation once the
 	// deregistration arrived.
 	notification *refreshAnswer
@@ -110,7 +114,7 @@ func newRefreshPeer(t *testing.T, script refreshScript) *refreshPeer {
 		deregistration: make(chan struct{}), dispatched: make(chan struct{}), done: make(chan struct{}),
 	}
 	p.heldID.Store(-1)
-	if script.restLate || script.notification != nil {
+	if script.restLate || script.restHeld || script.notification != nil {
 		p.heldID.Store(lateID)
 	}
 	go p.serve(t)
@@ -167,6 +171,9 @@ func (p *refreshPeer) serve(t *testing.T) {
 		case p.rest != nil && restToken == nil && req.HasOption(message.Block2):
 			restToken = req.Token()
 			answer = p.rest.message(t, req)
+			if p.restHeld {
+				p.heldID.Store(req.MessageID())
+			}
 			if p.restLate {
 				answer = emptyAnswer(message.Acknowledgement, req)
 			}
@@ -365,7 +372,7 @@ func (o lateObservation) requireNotification(ctx context.Context, t *testing.T, 
 // while Do waits, the one to the refresh or a late notification, goes to the
 // observation, whole or not at all.
 func TestLateNotificationReachesObservation(t *testing.T) {
-	first, rest := string(bytes.Repeat([]byte("b"), int(blockwise.SZX16.Size()))), "bbbbb"
+	first, rest := string(bytes.Repeat([]byte("b"), int(blockwise.SZX16.Size()))), refreshedRest
 	whole := refreshAnswer{code: codes.Content, observe: 2, body: refreshNotification}
 	inOneBlock := refreshAnswer{code: codes.Content, observe: 2, body: refreshNotification, block: message.Block2}
 	firstBlock := refreshAnswer{code: codes.Content, observe: 3, body: first, block: message.Block2, more: true}
@@ -435,7 +442,7 @@ func TestLateNotificationReachesObservation(t *testing.T) {
 // request for the rest belongs to the observation, so the representation goes to
 // the observation only, or is dropped once the observation ended.
 func TestRestOfResponseToRefreshIsNotTakenForDeregistration(t *testing.T) {
-	first, rest := string(bytes.Repeat([]byte("b"), int(blockwise.SZX16.Size()))), "bbbbb"
+	first, rest := string(bytes.Repeat([]byte("b"), int(blockwise.SZX16.Size()))), refreshedRest
 	start := func(ctx context.Context, t *testing.T, final refreshAnswer) lateObservation {
 		o := newLateObservation(ctx, t, refreshScript{
 			refresh:  refreshAnswer{code: codes.Content, observe: 2, body: first, block: message.Block2, more: true},
@@ -464,6 +471,53 @@ func TestRestOfResponseToRefreshIsNotTakenForDeregistration(t *testing.T) {
 		requireDeregisteredWithDo(ctx, t, o.cc, o.token)
 		o.requireNotification(ctx, t, first+rest)
 	})
+}
+
+// TestCancelSkipsRestOfResponseToRefresh covers a refresh answered without
+// Observe in blocks, the first of which is dispatched before Cancel. The rest,
+// requested with the token of the observation, is dispatched while Cancel waits
+// for the response to its deregistration: whether it completes the response or
+// refuses the request, Cancel returns the result of the deregistration.
+func TestCancelSkipsRestOfResponseToRefresh(t *testing.T) {
+	first := string(bytes.Repeat([]byte("b"), int(blockwise.SZX16.Size())))
+	lastBlock := refreshAnswer{code: codes.Content, observe: -1, body: refreshedRest, block: message.Block2, num: 1}
+	refused := refreshAnswer{code: codes.RequestEntityIncomplete, observe: -1}
+	accepted := refreshAnswer{code: codes.Content, observe: -1, body: deregisteredBody}
+	acceptedInOneBlock := refreshAnswer{code: codes.Content, observe: -1, body: deregisteredBody, block: message.Block2}
+	notFound := refreshAnswer{code: codes.NotFound, observe: -1}
+	for _, tt := range []struct {
+		name        string
+		rest, final refreshAnswer
+	}{
+		{name: "last block", rest: lastBlock, final: notFound},
+		{name: "last block, response in one block", rest: lastBlock, final: acceptedInOneBlock},
+		{name: "refusal", rest: refused, final: accepted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			o := newLateObservation(ctx, t, refreshScript{
+				refresh:  refreshAnswer{code: codes.Content, observe: -1, body: first, block: message.Block2, more: true},
+				rest:     &tt.rest,
+				restHeld: true,
+				final:    tt.final,
+			}, true)
+			select {
+			case <-o.peer.restAsked:
+			case <-ctx.Done():
+				require.Fail(t, "the client did not ask for the rest")
+			}
+			err := o.obs.Cancel(ctx)
+			if tt.final.code == codes.Content {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.final.code.String())
+			}
+			require.NoError(t, o.cc.Ping(ctx))
+			require.Zero(t, o.peer.unexpected.Load(), "the client asked for more blocks")
+			require.Empty(t, o.notifications)
+		})
+	}
 }
 
 // TestCancelWithContextOfRegistrationResponse covers an application that

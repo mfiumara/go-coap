@@ -132,6 +132,7 @@ const (
 	overflowBody2    = "observe=7/payload=2"
 	overflowRecovery = "payload=5"
 	overflowObserve1 = "observe=1"
+	overflowChanged  = "2.04"
 )
 
 func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
@@ -313,11 +314,21 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		msg.SetObserve(observe)
 		return msg
 	}
+	// refused is the piggybacked response of a server that refused a refresh
+	// or, on the route of the registration, the registration.
+	refused := func() *pool.Message {
+		msg := control(codes.NotFound)
+		msg.SetMatchedByMessageID(true)
+		msg.SetAnswersRegistration(true)
+		return msg
+	}
 	tests := []struct {
 		name     string
 		capacity int
-		queued   []*pool.Message
-		incoming *pool.Message
+		// deregisters is set for the route of a deregistration.
+		deregisters bool
+		queued      []*pool.Message
+		incoming    *pool.Message
 		// gap is how much later than the queued responses the incoming one
 		// is received.
 		gap  time.Duration
@@ -328,6 +339,36 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			queued:   []*pool.Message{refreshed(5)},
 			incoming: deregistered(6),
 			want:     []string{overflowObserve6},
+		},
+		{
+			name: "refusal of a refresh gives way to the response to a deregistration", capacity: 2, deregisters: true,
+			queued:   []*pool.Message{control(codes.RequestEntityIncomplete), refused()},
+			incoming: control(codes.Changed),
+			want:     []string{overflowReport, overflowChanged},
+		},
+		{
+			name: "refusal of a refresh gives way to a payload of the response to a deregistration", capacity: 1, deregisters: true,
+			queued:   []*pool.Message{refused()},
+			incoming: payload(1),
+			want:     []string{overflowPayload},
+		},
+		{
+			name: "refusal of a registration outlives a payload", capacity: 2,
+			queued:   []*pool.Message{payload(1), refused()},
+			incoming: control(codes.RequestEntityIncomplete),
+			want:     []string{overflowNotFound, overflowReport},
+		},
+		{
+			name: "refusal of a registration is not given up before a report", capacity: 1,
+			queued:   []*pool.Message{refused()},
+			incoming: control(codes.RequestEntityIncomplete),
+			want:     []string{overflowNotFound},
+		},
+		{
+			name: "newest unmatched response is dropped on the route of a deregistration", capacity: 1, deregisters: true,
+			queued:   []*pool.Message{control(codes.RequestEntityIncomplete)},
+			incoming: control(codes.Changed),
+			want:     []string{overflowReport},
 		},
 		{
 			name: "recovery payload gives way to the payloads of the freshest body", capacity: 3,
@@ -489,14 +530,15 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		{name: "deregistration response is no notification", capacity: 1, queued: []*pool.Message{deregistered(1)}, incoming: overflowNotification(2), want: []string{overflowObserve1}},
 		{name: "payload gives way to a report", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: control(codes.RequestEntityIncomplete), want: []string{overflowPayload, overflowReport}},
 		{name: "newest payload is dropped", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: payload(3), want: []string{overflowPayload, "payload=2"}},
-		{name: "continue gives way to a final response", capacity: 1, queued: []*pool.Message{control(codes.Continue)}, incoming: control(codes.Changed), want: []string{"2.04"}},
-		{name: "newest continue is dropped", capacity: 1, queued: []*pool.Message{control(codes.Changed)}, incoming: control(codes.Continue), want: []string{"2.04"}},
+		{name: "continue gives way to a final response", capacity: 1, queued: []*pool.Message{control(codes.Continue)}, incoming: control(codes.Changed), want: []string{overflowChanged}},
+		{name: "newest continue is dropped", capacity: 1, queued: []*pool.Message{control(codes.Changed)}, incoming: control(codes.Continue), want: []string{overflowChanged}},
 		{name: "newest report is dropped", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: control(codes.Content), want: []string{overflowReport}},
 		{name: "no capacity", capacity: 0, incoming: overflowNotification(1), want: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			route, reported := newOverflowRoute(tt.capacity)
+			route.deregisters = tt.deregisters
 			received := time.Now()
 			for _, msg := range tt.queued {
 				reportOverflow(route, route.enqueueReceivedLocked(msg, received))
@@ -512,6 +554,34 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestQBlockRouteIsThatOfTheDeregistrationItSends checks that a route is that
+// of a deregistration once it sends one, and stays so for the later requests of
+// the body, which carry no Observe.
+func TestQBlockRouteIsThatOfTheDeregistrationItSends(t *testing.T) {
+	cc := newQRouteContextConn(t)
+	exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("transfer"))
+	require.NoError(t, err)
+	defer exchange.Close()
+	route, ok := exchange.(*qBlockRoute)
+	require.True(t, ok)
+	// The message is not sent, as its context has ended.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	send := func(observe int) bool {
+		msg := qControlMessage()
+		msg.SetContext(canceled)
+		if observe >= 0 {
+			msg.SetObserve(uint32(observe))
+		}
+		require.Error(t, exchange.Send(msg))
+		return route.deregisters
+	}
+	require.False(t, send(0), "a registration")
+	require.False(t, send(-1), "a request without Observe")
+	require.True(t, send(1), "a deregistration")
+	require.True(t, send(-1), "a request for the rest of its response")
 }
 
 func TestQBlockRouteOverflowKeepsTheOSCOREMarkOfACopy(t *testing.T) {
