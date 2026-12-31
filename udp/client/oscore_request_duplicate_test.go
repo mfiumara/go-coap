@@ -279,8 +279,19 @@ func TestOSCORERequestWithMessageIDOfEarlierProtectedRequest(t *testing.T) {
 // The response to an earlier verified request that is ready only after that to
 // a later one with its message ID does not take the place of the latter.
 func TestOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t *testing.T) {
+	for name, newOptions := range map[string]func() []Option{
+		"that compares the order": func() []Option { return nil },
+		"of the application":      func() []Option { return []Option{WithResponseMessageCache(newMapResponseCache())} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			testOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t, newMixedServer(t, func(*Config) {}, newOptions()...))
+		})
+	}
+}
+
+func testOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t *testing.T, s *mixedServer) {
+	t.Helper()
 	const mid = 1234
-	s := newMixedServer(t, func(*Config) {})
 	store := func(arrival uint64, body string) {
 		resp := pool.NewMessage(context.Background())
 		resp.SetMessage(message.Message{Code: codes.Content, Type: message.Acknowledgement, MessageID: mid, Payload: []byte(body)})
@@ -311,7 +322,46 @@ func TestOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t *testing.T) {
 	s.cc.oscoreRequests[mid] = udpOSCORERequest{arrival: 4}
 	store(0, "error found on receipt")
 	require.Equal(t, "error found on receipt", cached())
-	require.Equal(t, 1, s.cc.responseMsgCache.(*messageCache).length())
+	if cache, ok := s.cc.responseMsgCache.(*messageCache); ok {
+		require.Equal(t, 1, cache.length())
+	}
+}
+
+// slowCache is a cache whose Store returns only once released, after the
+// response is stored.
+type slowCache struct {
+	MessageCache
+	stored, release chan struct{}
+}
+
+func (c slowCache) Store(key string, msg *pool.Message) error {
+	err := c.MessageCache.Store(key, msg)
+	c.stored <- struct{}{}
+	<-c.release
+	return err
+}
+
+// A copy of a verified request that arrives while the reply is being stored is
+// not dropped: it gets the reply.
+func TestOSCORERequestCopyDuringStoreGetsReply(t *testing.T) {
+	cache := slowCache{MessageCache: newMapResponseCache(), stored: make(chan struct{}), release: make(chan struct{})}
+	s := newMixedServer(t, func(*Config) {}, WithResponseMessageCache(cache))
+	protected, _ := s.protect(s.request(message.Confirmable, 1234, message.Token{0x02}, "private"))
+	datagram := s.datagram(protected)
+	s.receive(protected)
+	<-cache.stored
+	done := make(chan error, 1)
+	go func() { done <- s.cc.Process(nil, datagram) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		require.Fail(t, "the copy was dropped")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(cache.release)
+	require.NoError(t, <-done)
+	require.Eventually(t, func() bool { return s.session.writtenCount() == 2 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), s.calls.Load())
 }
 
 // rememberResponse caches a response to an earlier verified request with the
@@ -565,6 +615,11 @@ func TestOSCOREChangedRepeatedResponseIsProtected(t *testing.T) {
 			setNotification(msg)
 			w.SetMessage(msg)
 		},
+		"replaced by an equal one": func(w *responsewriter.ResponseWriter[*Conn]) {
+			msg := w.Conn().AcquireMessage(w.Conn().Context())
+			require.NoError(t, w.Message().Clone(msg))
+			w.SetMessage(msg)
+		},
 		"changed in place": func(w *responsewriter.ResponseWriter[*Conn]) { setNotification(w.Message()) },
 		"payload changed": func(w *responsewriter.ResponseWriter[*Conn]) {
 			w.Message().SetBody(strings.NewReader("changed"))
@@ -599,6 +654,10 @@ func TestOSCOREChangedRepeatedResponseIsProtected(t *testing.T) {
 				s.receive(duplicate)
 				plain, err := s.client.UnprotectResponse(s.reply(4), exchange)
 				require.NoError(t, err)
+				if name == "replaced by an equal one" {
+					require.Equal(t, "/public", string(plain.Payload))
+					return
+				}
 				require.Equal(t, "changed", string(plain.Payload))
 			})
 		}
