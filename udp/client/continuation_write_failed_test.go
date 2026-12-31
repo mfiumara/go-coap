@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -312,4 +313,41 @@ func TestTooLargeBlockWhileAnotherIsPending(t *testing.T) {
 	c.session.setWriteError(nil)
 	c.piggybacked(pending, blockReply{code: codes.Changed})
 	require.NoError(t, c.result(done))
+}
+
+// With OSCORE Outer Block-wise, the first block of a response is not verified
+// yet: also then a registration returns the error for which the connection is
+// closed.
+func TestFailedWriteOfContinuationOfUnverifiedResponse(t *testing.T) {
+	for _, notification := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without Observe", true: "with Observe"}[notification], func(t *testing.T) {
+			c := observeWithOSCOREOuterBlockwise(t, func(*pool.Message) {})
+			token, exchange := c.unprotectWritten(1)
+			c.session.setWriteError(&client.RequestNotSentError{Err: errUnansweredTestWrite})
+			var options []message.Option
+			if notification {
+				options = append(options, message.Option{ID: message.Observe, Value: []byte{1}})
+			}
+			protected, err := c.server.ProtectResponseWithPartialIV(message.Message{
+				Code: codes.Content, Token: token, Options: options, Payload: make([]byte, 100),
+			}, exchange)
+			require.NoError(t, err)
+			c.handle(func(resp *pool.Message) {
+				// The first block of the protected response.
+				block, errB := blockwise.EncodeBlockOption(blockwise.SZX64, 0, true)
+				require.NoError(t, errB)
+				payload := protected.Payload
+				protected.Payload = nil
+				resp.SetMessage(protected)
+				resp.SetOptionUint32(message.Block2, block)
+				resp.SetBody(bytes.NewReader(payload[:64]))
+			})
+			err = <-c.registered
+			require.ErrorIs(t, err, errUnansweredTestWrite)
+			requireMaybeSent(t, err)
+			require.Eventually(t, func() bool { return c.cc.Context().Err() != nil }, 5*time.Second, time.Millisecond)
+			require.Empty(t, c.registered)
+			require.Empty(t, c.bodies)
+		})
+	}
 }

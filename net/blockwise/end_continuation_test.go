@@ -11,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -226,4 +227,55 @@ func TestEndContinuationWithoutTransfer(t *testing.T) {
 func TestWithAnsweredRequestOfOtherRequest(t *testing.T) {
 	ctx := t.Context()
 	require.Equal(t, ctx, WithAnsweredRequest(ctx, context.Background()))
+}
+
+// When the connection is closed as the request for the next block failed, the
+// registration of an observation returns the reason, also when the response is
+// not verified: no other one will come. Neither a response that comes after
+// all nor the end of the connection gives it another result.
+func TestFailContinuationEndsRegistration(t *testing.T) {
+	errFailed := errors.New("failed")
+	for _, tc := range []struct {
+		name         string
+		notification bool
+		unverified   bool
+	}{
+		{name: "response without Observe"},
+		{name: "unverified response without Observe", unverified: true},
+		{name: "response with Observe", notification: true},
+		{name: "unverified response with Observe", notification: true, unverified: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObservationInstanceClient(t)
+			ctx, closeConn := context.WithCancel(t.Context())
+			defer closeConn()
+			c.conn.ctx = ctx
+			done := inBackground(c.startObservation(t.Context()))
+			block := blockOf(t, c.body, c.token, 0)
+			if tc.notification {
+				block = c.notification()
+			}
+			if tc.unverified {
+				block.SetContext(unverifiedresponse.With(block.Context()))
+			}
+			next := c.receive(block)
+			require.NotNil(t, next)
+
+			FailContinuation(next.Context(), nil)
+			FailContinuation(next.Context(), errFailed)
+			FailContinuation(next.Context(), errors.New("failed again"))
+			verified := pool.NewMessage(context.Background())
+			verified.SetCode(codes.Content)
+			verified.SetToken(c.token)
+			verified.SetObserve(8)
+			c.handler.HandleNotificationOrNext(responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.conn), verified)
+			closeConn()
+			result := requireRegistrationResult(t, done)
+			require.Equal(t, errFailed, result.err)
+			require.Nil(t, result.o)
+			c.mutex.Lock()
+			defer c.mutex.Unlock()
+			require.Empty(t, *c.started[0], "the response was delivered")
+		})
+	}
 }

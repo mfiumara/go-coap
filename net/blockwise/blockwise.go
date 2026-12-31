@@ -1586,7 +1586,8 @@ type continuationEnd struct {
 	// request is the request, or nil when it is not counted.
 	request *blockRequest
 	end     func(error)
-	// fail ends only the wait for the response, or is nil when nothing waits.
+	// fail ends only the wait for the response, for FailContinuation, or is nil
+	// when nothing waits.
 	fail func(error)
 }
 
@@ -1640,8 +1641,9 @@ func EndContinuation(ctx context.Context, err error) {
 // FailContinuation is EndContinuation for a transport that closes the
 // connection as the request with ctx failed. No other request will be answered
 // then, so the Do or the registration that waits for the response returns err
-// also when the transfer went on, or another request for the block is pending.
-// The transport calls it before it closes the connection.
+// also when the transfer went on, another request for the block is pending, or
+// the response may not be authentic. The transport calls it before it closes
+// the connection.
 func FailContinuation(ctx context.Context, err error) {
 	if ctx == nil || err == nil {
 		return
@@ -8468,28 +8470,44 @@ func (b *BlockWise[C]) failedContinuationEnder(r *pool.Message, mg *messageGuard
 	if requests := continuingRequests(mg, block, sentRequest); requests != nil {
 		request = requests.add(r.Context(), offset)
 	}
-	return continuationEnd{request: request, fail: fail, end: func(err error) {
-		if request != nil && !request.failed(err) || mg != nil && (mg.completed.Load() || mg.replaced.Load()) {
-			return
-		}
-		if current := cachedReceivedMessageGuardByToken(b, block.exchangeKey); current != nil && current != mg && !current.answersNoRequestInFlight() {
+	// Once the connection is closed, no verified response will come either.
+	failClosed := b.responseWaitFailer(sentRequest.Context(), rejectedResponse{})
+	return continuationEnd{request: request, fail: failClosed, end: func(err error) {
+		if request != nil && !request.failed(err) || b.receivedTransferWentOn(mg, block) {
 			return
 		}
 		err = requestnotsent.MaybeSent(err)
-		if block.continuation != nil {
-			if !unverified {
-				err = &unansweredContinuationError{err: err}
-			}
-			b.endRejectedContinuation(block, err)
+		if block.continuation == nil {
+			b.endReceivedTransfer(mg, block, fail, err)
 			return
 		}
-		if mg != nil {
-			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+		if !unverified {
+			err = &unansweredContinuationError{err: err}
 		}
-		if fail != nil {
-			fail(err)
-		}
+		b.endRejectedContinuation(block, err)
 	}}
+}
+
+// receivedTransferWentOn reports whether a failed request for the next block of
+// the transfer of mg, or for the first one when mg is nil, no longer matters:
+// the transfer is complete, or another one took its place.
+func (b *BlockWise[C]) receivedTransferWentOn(mg *messageGuard, block receivedBlock) bool {
+	if mg != nil && (mg.completed.Load() || mg.replaced.Load()) {
+		return true
+	}
+	current := cachedReceivedMessageGuardByToken(b, block.exchangeKey)
+	return current != nil && current != mg && !current.answersNoRequestInFlight()
+}
+
+// endReceivedTransfer removes the transfer of mg, unless nil, and ends the wait
+// for its response with fail, unless nil.
+func (b *BlockWise[C]) endReceivedTransfer(mg *messageGuard, block receivedBlock, fail func(error), err error) {
+	if mg != nil {
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	}
+	if fail != nil {
+		fail(err)
+	}
 }
 
 // continuingRequests returns the requests that a request for the next block of
